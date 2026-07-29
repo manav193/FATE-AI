@@ -1,54 +1,54 @@
 # FATE AI
 
-A professional multi-model AI workspace designed to keep conversations and coding tasks moving across officially connected AI providers.
+FATE AI is a multi-provider AI workspace that explores account-aware routing, provider health, failover, usage visibility, and coding-agent workflows from one interface.
 
-## What is included
+## Current capabilities
 
-- Premium responsive chat workspace
+- Responsive chat workspace
 - Provider account pool with health, budget, latency, and priority visibility
-- Smart routing and automatic failover timeline
-- Chat, model comparison, coding agent, provider vault, and usage views
+- Smart routing and retryable failover timeline
+- Chat, model comparison, coding-agent, provider-vault, and usage views
 - Local interactive demo state with no secrets required
-- Type-safe provider and routing models
-- Real server-side OpenAI, Groq, Gemini, and Anthropic adapters
-- Multiple-account priority routing with retryable failover
+- Server-side OpenAI, Groq, Gemini, and Anthropic adapters
+- Multiple-account priority routing
 - Request validation, timeouts, secure headers, and redacted provider status
 - Automated routing tests
 
-> Consumer subscriptions such as ChatGPT Plus, Claude Pro, or Gemini Advanced are not API balances. FATE AI will support official provider APIs and provider-authorized OAuth flows only.
+> Consumer subscriptions such as ChatGPT Plus, Claude Pro, or Gemini Advanced are not API balances. FATE AI is designed around official provider APIs and provider-authorized access only.
 
-## Run locally
+## Local development
 
 ```bash
+git clone https://github.com/manav193/FATE-AI.git
+cd FATE-AI
 npm install
-npm run test
+npm test
 npm run dev
 ```
 
-Copy `.env.example` to `.env`, add at least one official provider API key, and open the URL printed by Vite. The client runs on port 4173 and proxies API requests to the server on port 4174.
+Copy `.env.example` to `.env`, then configure at least one supported provider key. The client uses port `4173` and proxies API requests to the server on port `4174`.
 
-## Current status
+## Architecture direction
 
-The chat endpoint now performs real non-streaming completions and can fail over between configured accounts. Encrypted persistent credential storage, streaming, sandboxed coding execution, and durable usage tracking are the next implementation layers.
-
-## Planned architecture
-
-- React + TypeScript client
+- React and TypeScript client
 - Server-side provider adapters
-- Encrypted credential vault
 - Capability-aware routing engine
-- Context checkpoints for seamless failover
+- Encrypted credential vault
 - Sandboxed coding-agent runtime
-- Audit logs, budgets, and usage controls
+- Durable audit, budget, and usage controls
 
 ## Security principles
 
-- Never expose raw provider credentials to the browser
+- Never expose provider credentials to browser-delivered code
 - Never log secrets or full authorization headers
-- Encrypt credentials at rest and use short-lived server sessions
-- Require explicit approval for destructive coding-agent actions
-- Preserve provider terms, rate limits, and account policies
+- Encrypt credentials at rest
+- Require explicit approval for destructive agent actions
+- Respect provider terms, rate limits, and account policies
+
+## Project status
+
+Non-streaming provider completions and account failover are implemented. Streaming, encrypted persistent credentials, sandboxed execution, and durable usage accounting remain future work unless the current source indicates otherwise.
 
 ## License
 
-No license has been granted yet. All rights reserved until a license is added.
+No license has been granted. All rights reserved until a license is added.
