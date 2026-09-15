@@ -11,3 +11,5 @@ vite.config.js
 vite.config.d.ts
 .vscode
 .idea
+.fate-agent
+.fate-ai

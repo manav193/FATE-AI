@@ -1,45 +1,129 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
-const ignoredDirectories = new Set([".git", "node_modules", "dist", "coverage", ".next", ".vite"]);
+const forbiddenDirectories = new Set([".git", ".fate-agent", ".fate-ai", "node_modules", "dist", "build", "coverage", ".next", ".vite"]);
 const allowedExtensions = new Set([".ts", ".tsx", ".js", ".jsx", ".json", ".md", ".css", ".html", ".yml", ".yaml"]);
-const ignoredFiles = new Set(["package-lock.json", "yarn.lock", "pnpm-lock.yaml"]);
+const forbiddenFiles = new Set(["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"]);
+const MAX_FILES = 60;
+const MAX_FILE_BYTES = 100_000;
+const MAX_CONTEXT_CHARS = 110_000;
+
+function isConversationDatabasePath(candidate: string) {
+  if (!process.env.FATE_DATABASE_PATH) return false;
+  const configured = path.resolve(process.env.FATE_DATABASE_PATH);
+  return process.platform === "win32" ? configured.toLowerCase() === path.resolve(candidate).toLowerCase() : configured === path.resolve(candidate);
+}
+
+export interface ProposedChange {
+  path: string;
+  operation: "create" | "update" | "delete";
+  content?: string;
+}
+
+export interface ParsedAgentProposal {
+  summary: string;
+  changes: ProposedChange[];
+  suggestedCommands: string[];
+}
+
+function containsForbiddenPart(relativePath: string): boolean {
+  const parts = relativePath.replaceAll("\\", "/").split("/").filter(Boolean);
+  return parts.some((part) => forbiddenDirectories.has(part.toLowerCase()))
+    || parts.some((part) => part.toLowerCase().startsWith(".env"))
+    || (parts.length > 0 && forbiddenFiles.has(parts.at(-1)!.toLowerCase()));
+}
+
+export function workspaceRoot(userId?:string): string {
+  if(userId){if(!/^[0-9a-f-]{36}$/i.test(userId))throw new Error("Invalid workspace owner");return path.resolve(process.env.FATE_AGENT_WORKSPACES_ROOT||path.join(process.cwd(),".fate-ai","workspaces"),userId);}
+  return path.resolve(process.env.FATE_AGENT_WORKSPACE || process.cwd());
+}
+
+export async function resolveWorkspacePath(root: string, relativePath: string, allowMissing = false): Promise<string> {
+  if (!relativePath || relativePath.includes("\0") || path.isAbsolute(relativePath) || containsForbiddenPart(relativePath)) {
+    throw new Error("Path is not allowed: " + relativePath);
+  }
+  const normalized = relativePath.replaceAll("\\", "/");
+  if (!allowedExtensions.has(path.extname(normalized).toLowerCase())) throw new Error("Only approved text file types are allowed: " + relativePath);
+  if (normalized.split("/").some((part) => part === ".." || part === "." || !part)) throw new Error("Path is not allowed: " + relativePath);
+  const canonicalRoot = await realpath(root);
+  const candidate = path.resolve(canonicalRoot, ...normalized.split("/"));
+  if (candidate === canonicalRoot || !candidate.startsWith(canonicalRoot + path.sep)) throw new Error("Path escapes the configured workspace");
+  if (isConversationDatabasePath(candidate)) throw new Error("Conversation database paths are not allowed");
+
+  let cursor = candidate;
+  while (cursor !== canonicalRoot) {
+    try {
+      const info = await lstat(cursor);
+      if (info.isSymbolicLink()) throw new Error("Symbolic links are not allowed in agent paths");
+      if (cursor === candidate && info.isDirectory()) throw new Error("Agent file path points to a directory");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (!allowMissing && cursor === candidate) throw error;
+    }
+    cursor = path.dirname(cursor);
+  }
+  return candidate;
+}
+
+export function hashContent(value: string | null): string {
+  return createHash("sha256").update(value ?? "<missing>").digest("hex");
+}
 
 async function collectFiles(root: string, directory: string, output: string[]): Promise<void> {
-  if (output.length >= 40) return;
+  if (output.length >= MAX_FILES) return;
   const entries = await readdir(directory, { withFileTypes: true });
   for (const entry of entries) {
-    if (output.length >= 40) break;
-    if (entry.name.startsWith(".env") || ignoredFiles.has(entry.name)) continue;
+    if (output.length >= MAX_FILES) break;
+    if (entry.name.toLowerCase().startsWith(".env") || forbiddenFiles.has(entry.name.toLowerCase())) continue;
     const absolute = path.join(directory, entry.name);
+    if (isConversationDatabasePath(absolute)) continue;
+    if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) {
-      if (!ignoredDirectories.has(entry.name)) await collectFiles(root, absolute, output);
+      if (!forbiddenDirectories.has(entry.name.toLowerCase())) await collectFiles(root, absolute, output);
       continue;
     }
     if (entry.isFile() && allowedExtensions.has(path.extname(entry.name).toLowerCase())) {
-      output.push(path.relative(root, absolute).replaceAll(path.sep, "/"));
+      const info = await stat(absolute);
+      if (info.size <= MAX_FILE_BYTES) output.push(path.relative(root, absolute).replaceAll(path.sep, "/"));
     }
   }
 }
 
-export async function repositorySnapshot(): Promise<{ rootName: string; files: string[]; context: string }> {
-  const root = path.resolve(process.env.FATE_AGENT_WORKSPACE || process.cwd());
+export async function readSafeFile(root: string, relative: string): Promise<string | null> {
+  const absolute = await resolveWorkspacePath(root, relative, true);
+  try {
+    const info = await stat(absolute);
+    if (!info.isFile() || info.size > MAX_FILE_BYTES) throw new Error("File is not a safe text file");
+    const value = await readFile(absolute);
+    if (value.includes(0)) throw new Error("Binary files are not allowed");
+    return value.toString("utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+export async function repositorySnapshot(rootOverride?:string): Promise<{ root: string; rootName: string; files: string[]; context: string }> {
+  const root = rootOverride??workspaceRoot();
   const info = await stat(root);
   if (!info.isDirectory()) throw new Error("FATE_AGENT_WORKSPACE is not a directory");
+  const canonicalRoot = await realpath(root);
   const files: string[] = [];
-  await collectFiles(root, root, files);
-  let remaining = 110_000;
+  await collectFiles(canonicalRoot, canonicalRoot, files);
+  let remaining = MAX_CONTEXT_CHARS;
   const sections: string[] = [];
   const included: string[] = [];
   for (const relative of files) {
     if (remaining <= 0) break;
-    const value = await readFile(path.join(root, relative), "utf8");
+    const value = await readSafeFile(canonicalRoot, relative);
+    if (value === null) continue;
     const safe = value.slice(0, Math.min(14_000, remaining));
     sections.push(`\n--- FILE: ${relative} ---\n${safe}`);
     included.push(relative);
     remaining -= safe.length;
   }
-  return { rootName: path.basename(root), files: included, context: sections.join("\n") };
+  return { root: canonicalRoot, rootName: path.basename(canonicalRoot), files: included, context: sections.join("\n") };
 }
 
 export function codingAgentPrompt(task: string, snapshot: Awaited<ReturnType<typeof repositorySnapshot>>) {
@@ -47,13 +131,40 @@ export function codingAgentPrompt(task: string, snapshot: Awaited<ReturnType<typ
     messages: [
       {
         role: "system" as const,
-        content: "You are FATE Coding Agent in read-only analysis mode. Inspect the supplied repository snapshot. Give a concrete implementation plan, name exact files, identify risks, and include focused code snippets or a unified diff when useful. Never claim you executed commands, edited files, or ran tests. Do not request or reveal secrets.",
+        content: `You are FATE Coding Agent. Return ONLY valid JSON with this exact shape: {"summary":"...","changes":[{"path":"relative/file.ts","operation":"create|update|delete","content":"complete final file content; omit only for delete"}],"suggestedCommands":["npm test|npm run lint|npm run build"]}. Propose the smallest correct change. Paths must be relative and selected only from the supplied repository or a necessary new source/test file. Never target secrets, .env files, .git, dependencies, generated output, lock files, or binary files. Use complete replacement content, not patches. Do not claim files were written or commands ran.`,
       },
       {
         role: "user" as const,
         content: `Repository: ${snapshot.rootName}\nTask: ${task}\n\nRepository snapshot (${snapshot.files.length} files):${snapshot.context}`,
       },
     ],
-    temperature: 0.2,
+    temperature: 0.1,
   };
+}
+
+export function parseAgentProposal(raw: string): ParsedAgentProposal {
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1];
+  const candidate = fenced ?? raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1);
+  let value: unknown;
+  try { value = JSON.parse(candidate); } catch { throw new Error("The selected model did not return a valid structured proposal"); }
+  if (!value || typeof value !== "object") throw new Error("The selected model returned an invalid proposal");
+  const record = value as Record<string, unknown>;
+  if (typeof record.summary !== "string" || !record.summary.trim()) throw new Error("Proposal summary is missing");
+  if (!Array.isArray(record.changes) || record.changes.length < 1 || record.changes.length > 20) throw new Error("Proposal must contain between 1 and 20 changes");
+  const changes = record.changes.map((item): ProposedChange => {
+    if (!item || typeof item !== "object") throw new Error("Proposal contains an invalid change");
+    const change = item as Record<string, unknown>;
+    if (typeof change.path !== "string" || !["create", "update", "delete"].includes(String(change.operation))) throw new Error("Proposal contains an invalid file operation");
+    const operation = change.operation as ProposedChange["operation"];
+    if (operation !== "delete" && typeof change.content !== "string") throw new Error("Proposed writes require complete file content");
+    if (typeof change.content === "string" && (change.content.length > MAX_FILE_BYTES || change.content.includes("\0"))) throw new Error("Proposed file content is unsafe or too large");
+    return { path: change.path.replaceAll("\\", "/"), operation, ...(operation === "delete" ? {} : { content: change.content as string }) };
+  });
+  if (changes.reduce((total, change) => total + (change.content?.length ?? 0), 0) > 500_000) throw new Error("Proposal content is too large");
+  if (new Set(changes.map((change) => change.path.toLowerCase())).size !== changes.length) throw new Error("Proposal contains duplicate paths");
+  const allowedCommands = new Set(["npm test", "npm run lint", "npm run build"]);
+  const suggestedCommands = Array.isArray(record.suggestedCommands)
+    ? record.suggestedCommands.filter((command): command is string => typeof command === "string" && allowedCommands.has(command))
+    : [];
+  return { summary: record.summary.trim().slice(0, 2_000), changes, suggestedCommands };
 }

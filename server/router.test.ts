@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { NoRouteError, routeChat } from "./router";
+import { NoRouteError, routeChat, routeChatStream, StreamCancelledError, StreamInterruptedError } from "./router";
 import type { ProviderAccount } from "./types";
 
 const accounts: ProviderAccount[] = [
@@ -173,3 +173,93 @@ test("skips an invalid account and continues to another provider", async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test("streaming failover happens only before visible tokens", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    if (calls === 1) return new Response(JSON.stringify({ error: { message: "rate limited" } }), { status: 429 });
+    return new Response('data: {"choices":[{"delta":{"content":"safe fallback"}}]}\n\ndata: [DONE]\n\n', { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  try {
+    let visible = "";
+    const failovers: string[] = [];
+    const routed = await routeChatStream(accounts, { messages: [{ role: "user", content: "hello" }] }, new AbortController().signal, { onToken: (token) => { visible += token; }, onFailover: (attempt) => failovers.push(attempt.accountId) });
+    assert.equal(routed.result.accountId, "standby");
+    assert.equal(visible, "safe fallback");
+    assert.deepEqual(failovers, ["primary"]);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("mid-stream malformed data preserves partial text and never mixes providers", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return new Response('data: {"choices":[{"delta":{"content":"partial"}}]}\n\ndata: {malformed}\n\n', { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  try {
+    let visible = "";
+    await assert.rejects(
+      () => routeChatStream(accounts, { messages: [{ role: "user", content: "hello" }] }, new AbortController().signal, { onToken: (token) => { visible += token; } }),
+      (error: unknown) => error instanceof StreamInterruptedError && error.partialText === "partial",
+    );
+    assert.equal(visible, "partial");
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("a stream that closes without its terminal marker is interrupted after partial text", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return new Response('data: {"choices":[{"delta":{"content":"unfinished"}}]}\n\n', { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  try {
+    await assert.rejects(
+      () => routeChatStream(accounts, { messages: [{ role: "user", content: "hello" }] }, new AbortController().signal, { onToken: () => undefined }),
+      (error: unknown) => error instanceof StreamInterruptedError && /disconnected/.test(error.attempt.reason),
+    );
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("aborting a stream cancels its reader and cleans up without failover", async () => {
+  const originalFetch = globalThis.fetch;
+  let readerCancelled = false;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return new Response(new ReadableStream<Uint8Array>({ cancel() { readerCancelled = true; } }), { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const controller = new AbortController();
+  try {
+    const routed = routeChatStream(accounts, { messages: [{ role: "user", content: "hello" }] }, controller.signal, { onToken: () => undefined });
+    setTimeout(() => controller.abort(), 20);
+    await assert.rejects(routed, (error: unknown) => error instanceof StreamCancelledError);
+    assert.equal(readerCancelled, true);
+    assert.equal(calls, 1);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("a provider timeout before text aborts that stream and fails over", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  let timedOutBodyCancelled = false;
+  globalThis.fetch = async () => {
+    calls += 1;
+    if (calls === 1) return new Response(new ReadableStream<Uint8Array>({ cancel() { timedOutBodyCancelled = true; } }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    return new Response('data: {"choices":[{"delta":{"content":"after timeout"}}]}\n\ndata: [DONE]\n\n', { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  try {
+    const failures: string[] = [];
+    const routed = await routeChatStream(accounts, { messages: [{ role: "user", content: "hello" }] }, new AbortController().signal, { onToken: () => undefined, onFailover: (attempt) => failures.push(attempt.reason) }, 20);
+    assert.equal(routed.result.accountId, "standby");
+    assert.equal(timedOutBodyCancelled, true);
+    assert.deepEqual(failures, ["Provider stream timed out"]);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("streamed upstream errors are redacted and output limits are enforced",async()=>{const originalFetch=globalThis.fetch;const secret="sk-upstream-secret";let mode:"secret"|"large"="secret";globalThis.fetch=async()=>mode==="secret"?new Response(`data: {"error":{"message":"${secret}"}}\n\n`,{status:200,headers:{"content-type":"text/event-stream"}}):new Response('data: {"choices":[{"delta":{"content":"too large"}}]}\n\ndata: [DONE]\n\n',{status:200,headers:{"content-type":"text/event-stream"}});try{await assert.rejects(()=>routeChatStream([accounts[0]],{messages:[{role:"user",content:"hello"}]},new AbortController().signal,{onToken:()=>undefined}),(error:unknown)=>error instanceof NoRouteError&&!JSON.stringify(error.attempts).includes(secret)&&/streaming error/.test(error.attempts[0].reason));mode="large";await assert.rejects(()=>routeChatStream([accounts[0]],{messages:[{role:"user",content:"hello"}]},new AbortController().signal,{onToken:()=>undefined},1000,5),(error:unknown)=>error instanceof NoRouteError&&/output-size limit/.test(error.attempts[0].reason));}finally{globalThis.fetch=originalFetch;}});

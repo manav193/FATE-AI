@@ -88,3 +88,6 @@ export function loadProviderAccounts(): ProviderAccount[] {
 }
 
 export const providerTimeoutMs = Math.max(5_000, Number(process.env.PROVIDER_TIMEOUT_MS) || 45_000);
+export function chatConcurrencyLimit() { return Math.min(10, Math.max(1, Number(process.env.FATE_CHAT_CONCURRENCY_PER_USER) || 2)); }
+export function chatMaxOutputBytes() { return Math.min(192 * 1024, Math.max(8 * 1024, Number(process.env.FATE_CHAT_MAX_OUTPUT_BYTES) || 48 * 1024)); }
+export function streamCheckpointMs(){return Math.min(5_000,Math.max(250,Number(process.env.FATE_STREAM_CHECKPOINT_MS)||750));}

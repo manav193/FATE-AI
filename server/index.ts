@@ -1,13 +1,25 @@
 import "dotenv/config";
 import { createApp } from "./app";
+import { closeConversationDatabase } from "./sqlite-conversations";
+import { closeSecurityStore, securityStore } from "./security-store";
 
 const port = Number(process.env.PORT) || 4174;
-const server = createApp().listen(port, "127.0.0.1", () => {
-  console.log("FATE AI server listening on http://127.0.0.1:" + port);
+const host = process.env.HOST || (process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1");
+if (process.env.NODE_ENV !== "production" && process.env.FATE_DEV_SEED_EMAIL && process.env.FATE_DEV_SEED_PASSWORD) {
+  const store=securityStore();
+  if(!store.authenticate(process.env.FATE_DEV_SEED_EMAIL,process.env.FATE_DEV_SEED_PASSWORD))try{store.createUser(process.env.FATE_DEV_SEED_EMAIL,process.env.FATE_DEV_SEED_NAME||"Development User",process.env.FATE_DEV_SEED_PASSWORD);}catch(error){if(!(error instanceof Error&&/UNIQUE/i.test(error.message)))throw error;}
+}
+const server = createApp().listen(port, host, () => {
+  console.info(JSON.stringify({level:"info",event:"server_listening",host,port}));
 });
+const sessionCleanup=setInterval(()=>{try{securityStore().cleanupExpiredSessions();}catch{/* readiness reports database failures */}},60*60_000);sessionCleanup.unref();
 
+let shuttingDown=false;
 function shutdown() {
-  server.close(() => process.exit(0));
+  if(shuttingDown)return;shuttingDown=true;
+  clearInterval(sessionCleanup);
+  server.close(() => { closeConversationDatabase(); closeSecurityStore(); process.exit(0); });
+  setTimeout(()=>process.exit(1),10_000).unref();
 }
 
 process.on("SIGINT", shutdown);

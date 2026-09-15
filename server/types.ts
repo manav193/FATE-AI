@@ -1,4 +1,5 @@
 export type ProviderName = "openai" | "openrouter" | "groq" | "gemini" | "anthropic";
+export type ChatStreamEventName="generation_started"|"route_selected"|"token_delta"|"reasoning_status"|"usage"|"route_failed"|"generation_completed"|"generation_cancelled"|"generation_error";
 
 export interface ProviderAccount {
   id: string;
@@ -26,6 +27,8 @@ export interface ProviderResult {
   provider: ProviderName;
   accountId: string;
   model: string;
+  usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+  finishReason?: string;
 }
 
 export interface FailedAttempt {
