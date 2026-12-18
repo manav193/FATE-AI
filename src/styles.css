@@ -543,5 +543,8 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .gemini-escalate-toggle:hover{color:var(--text);border-color:rgba(85,167,243,.45)}
 .gemini-escalate-toggle.active{color:#8ac6ff;border-color:rgba(85,167,243,.5);background:rgba(85,167,243,.12)}
 .quota-note-badge{padding:3px 7px;border-radius:6px;font-size:8px;letter-spacing:.04em;color:var(--cyan);background:rgba(74,220,232,.09)}
+.metric-grid.limits-metric-grid{grid-template-columns:repeat(5,minmax(0,1fr))}
+@media(max-width:1100px){.metric-grid.limits-metric-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:900px){.limit-metrics{grid-template-columns:1fr 1fr}.vault-form-extended{grid-template-columns:1fr 1fr}}
-@media(max-width:600px){.limit-metrics,.vault-form-extended{grid-template-columns:1fr}}
+@media(max-width:780px){.metric-grid.limits-metric-grid{grid-template-columns:1fr 1fr}}
+@media(max-width:600px){.limit-metrics,.vault-form-extended{grid-template-columns:1fr}.metric-grid.limits-metric-grid{grid-template-columns:1fr}}

@@ -345,7 +345,7 @@ function LimitsAndKeysView() {
       </button>
     </div>
     {error && <p className="inline-error" role="alert">{error}</p>}
-    <div className="metric-grid">
+    <div className="metric-grid limits-metric-grid">
       <div className="metric-card"><strong>{summary?.totalKeys ?? 0}</strong><span>Tracked keys</span></div>
       <div className="metric-card"><strong>{(summary?.healthyKeys ?? 0) + (summary?.unlimitedKeys ?? 0)}</strong><span>Healthy / unlimited</span></div>
       <div className="metric-card"><strong>{summary?.cooldownKeys ?? 0}</strong><span>In cooldown</span></div>

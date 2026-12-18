@@ -17,7 +17,7 @@ import { compareChat, NoRouteError, routeChat, routeChatStream, StreamCancelledE
 import { encodeSse } from "./sse";
 import { conversationRepository } from "./sqlite-conversations";
 import type { ConversationRepository, PersistedMessage } from "./conversations";
-import { clearCookieOptions, cookieOptions, rateLimit, requireAuth, requireCsrf,requireJson, sessionCookieName, sessionToken } from "./security";
+import { clearCookieOptions, configuredCorsOrigins, cookieOptions, isAllowedOrigin, rateLimit, requireAuth, requireCsrf,requireJson, sessionCookieName, sessionToken } from "./security";
 import { securityStore,SecurityStore } from "./security-store";
 import { executeProvider } from "./adapters";
 import { chatConcurrencyLimit, defaultProviderBaseUrls, loadProviderAccounts, streamCheckpointMs } from "./config";
@@ -70,7 +70,30 @@ export function createApp(dependencies: { conversations?: ConversationRepository
   app.disable("x-powered-by");
   app.use((request,response,next)=>{const requestId=request.header("x-request-id")?.slice(0,100)||randomUUID();response.locals.requestId=requestId;response.setHeader("x-request-id",requestId);const started=Date.now();response.once("finish",()=>{console.info(JSON.stringify({level:"info",event:"http_request",requestId,method:request.method,path:request.path,status:response.statusCode,durationMs:Date.now()-started}));});next();});
   app.use(helmet({ crossOriginResourcePolicy: { policy: "same-origin" }, contentSecurityPolicy: { directives: { defaultSrc:["'self'"],scriptSrc:["'self'"],styleSrc:["'self'","'unsafe-inline'"],imgSrc:["'self'","data:"],connectSrc:["'self'"] } } }));
-  app.use((request,response,next)=>{const configured=process.env.FATE_CORS_ORIGIN;if(!configured){next();return;}const origin=request.header("origin");if(origin===configured){response.setHeader("access-control-allow-origin",configured);response.setHeader("vary","origin");response.setHeader("access-control-allow-credentials","true");if(request.method==="OPTIONS"){response.setHeader("access-control-allow-methods","GET,POST,PUT,PATCH,DELETE,OPTIONS");response.setHeader("access-control-allow-headers","content-type,x-csrf-token,x-request-id");response.status(204).end();return;}}else if(origin){response.status(403).json({error:"Origin is not allowed",requestId:response.locals.requestId});return;}next();});
+  app.use((request,response,next)=>{
+    const origin=request.header("origin");
+    if(!origin){next();return;}
+    const check=isAllowedOrigin(origin,request.header("host"));
+    if(!check.valid||!check.allowed){
+      response.status(403).json({error:check.valid?"Origin is not allowed":"Request origin is invalid",requestId:response.locals.requestId});
+      return;
+    }
+    const configured=configuredCorsOrigins();
+    const host=request.header("host");
+    const isCrossOrigin=Boolean(host&&new URL(origin).host!==host);
+    if(isCrossOrigin||configured.includes(origin)){
+      response.setHeader("access-control-allow-origin",origin);
+      response.setHeader("vary","origin");
+      response.setHeader("access-control-allow-credentials","true");
+      if(request.method==="OPTIONS"){
+        response.setHeader("access-control-allow-methods","GET,POST,PUT,PATCH,DELETE,OPTIONS");
+        response.setHeader("access-control-allow-headers","content-type,x-csrf-token,x-request-id");
+        response.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
   app.use(express.json({ limit: process.env.FATE_JSON_LIMIT || "256kb", strict:true }));
   app.use("/api",requireJson);
   app.use("/api",rateLimit({windowMs:60_000,max:Number(process.env.FATE_API_RATE_LIMIT||300),keyPrefix:"api"}));

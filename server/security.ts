@@ -4,6 +4,66 @@ import type { AuthSession, SecurityStore } from "./security-store";
 
 export const sessionCookieName = "fate_session";
 const safeMethods = new Set(["GET", "HEAD", "OPTIONS"]);
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+const LOOPBACK_DEV_PREVIEW_ORIGINS = new Set([
+  "http://localhost:4173",
+  "http://127.0.0.1:4173",
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+]);
+
+function isLoopbackHostHeader(hostHeader?: string): boolean {
+  if (!hostHeader) return false;
+  try {
+    const parsed = new URL(`http://${hostHeader}`);
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function configuredCorsOrigins(): string[] {
+  const raw = process.env.FATE_CORS_ORIGIN;
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0 && item !== "*");
+}
+
+export function isAllowedOrigin(origin: string, hostHeader?: string): { valid: boolean; allowed: boolean } {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return { valid: false, allowed: false };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { valid: true, allowed: false };
+  }
+
+  const normalizedOrigin = parsed.origin;
+  if (hostHeader && parsed.host === hostHeader) {
+    return { valid: true, allowed: true };
+  }
+  if (configuredCorsOrigins().includes(normalizedOrigin)) {
+    return { valid: true, allowed: true };
+  }
+
+  // Allow explicit loopback Vite dev/preview and server loopback origins only when targeting a local loopback server host.
+  if (isLoopbackHostHeader(hostHeader) && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) && parsed.protocol === "http:") {
+    if (LOOPBACK_DEV_PREVIEW_ORIGINS.has(normalizedOrigin)) {
+      return { valid: true, allowed: true };
+    }
+    const serverPort = String(Number(process.env.PORT) || 4174);
+    const hostPort = hostHeader?.includes(":") ? hostHeader.split(":").at(-1) : "";
+    if (parsed.port && (parsed.port === serverPort || (hostPort && parsed.port === hostPort))) {
+      return { valid: true, allowed: true };
+    }
+  }
+
+  return { valid: true, allowed: false };
+}
 
 function cookies(header?: string): Record<string, string> {
   if (!header) return {};
@@ -37,8 +97,9 @@ export function requireCsrf(request: Request, response: Response, next: NextFunc
   if (!auth || !token || !equalSecret(token, auth.csrfToken)) { response.status(403).json({ error: "CSRF validation failed", requestId: response.locals.requestId }); return; }
   const origin = request.header("origin");
   if (origin) {
-    try { const parsed = new URL(origin); const host = request.header("host"),configured=process.env.FATE_CORS_ORIGIN; if (parsed.host !== host && origin !== configured) { response.status(403).json({ error: "Request origin is not allowed", requestId: response.locals.requestId }); return; } }
-    catch { response.status(403).json({ error: "Request origin is invalid", requestId: response.locals.requestId }); return; }
+    const check = isAllowedOrigin(origin, request.header("host"));
+    if (!check.valid) { response.status(403).json({ error: "Request origin is invalid", requestId: response.locals.requestId }); return; }
+    if (!check.allowed) { response.status(403).json({ error: "Request origin is not allowed", requestId: response.locals.requestId }); return; }
   }
   next();
 }

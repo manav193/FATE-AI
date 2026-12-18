@@ -45,3 +45,48 @@ test("routing preferences and usage limits remain isolated per workspace",()=>{c
 test("account deletion requires password confirmation and cascades solely-owned data",()=>{const store=new SecurityStore(":memory:");try{const user=store.createUser("delete@example.com","Delete","correct horse battery staple");assert.equal(store.deleteAccount(user.id,"wrong password value","DELETE MY ACCOUNT"),false);assert.equal(store.deleteAccount(user.id,"correct horse battery staple","DELETE MY ACCOUNT"),true);assert.equal(store.database.prepare("SELECT 1 FROM users WHERE id=?").get(user.id),undefined);assert.equal(store.database.prepare("SELECT 1 FROM sessions WHERE user_id=?").get(user.id),undefined);}finally{store.close();}});
 
 test("provider base URLs block SSRF targets",()=>{assert.equal(validateProviderBaseUrl("openai","https://api.openai.com/custom"),"https://api.openai.com/custom");assert.equal(validateProviderBaseUrl("cloudflare","https://api.cloudflare.com/client/v4/accounts/acct1/ai"),"https://api.cloudflare.com/client/v4/accounts/acct1/ai");assert.equal(validateProviderBaseUrl("nvidia","https://integrate.api.nvidia.com/v1"),"https://integrate.api.nvidia.com/v1");assert.equal(validateProviderBaseUrl("sambanova","https://api.sambanova.ai/v1"),"https://api.sambanova.ai/v1");assert.equal(validateProviderBaseUrl("ollama","http://localhost:11434"),"http://localhost:11434");assert.equal(validateProviderBaseUrl("openai-compatible","https://api.together.xyz/v1"),"https://api.together.xyz/v1");for(const target of["http://api.openai.com","https://127.0.0.1","https://api.openai.com.evil.test","https://user:pass@api.openai.com","https://api.openai.com:444"])assert.throws(()=>validateProviderBaseUrl("openai",target));assert.throws(()=>validateProviderBaseUrl("ollama","https://example.com"));assert.throws(()=>validateProviderBaseUrl("openai-compatible","https://127.0.0.1/v1"));assert.throws(()=>validateProviderBaseUrl("cloudflare","https://evil.example/ai"));});
+
+test("allows loopback Vite dev/preview origins while rejecting disallowed cross-site origins", async () => withApi(async (baseUrl) => {
+  const client = await register(baseUrl, "origins@example.com");
+
+  for (const origin of ["http://localhost:4173", "http://127.0.0.1:4173", "http://localhost:5173", "http://127.0.0.1:5173"]) {
+    const allowed = await client.request("/api/conversations", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: "{}",
+    });
+    assert.equal(allowed.status, 201, `Expected ${origin} to be allowed`);
+    assert.equal(allowed.headers.get("access-control-allow-origin"), origin);
+    assert.notEqual(allowed.headers.get("access-control-allow-origin"), "*");
+  }
+
+  for (const origin of ["https://evil.example", "http://localhost.evil.test:4173", "http://localhost:9999", "null"]) {
+    const rejected = await client.request("/api/conversations", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: "{}",
+    });
+    assert.equal(rejected.status, 403, `Expected ${origin} to be rejected`);
+  }
+
+  const previousCors = process.env.FATE_CORS_ORIGIN;
+  process.env.FATE_CORS_ORIGIN = "https://app.fate-ai.example";
+  try {
+    const configuredAllowed = await client.request("/api/conversations", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://app.fate-ai.example" },
+      body: "{}",
+    });
+    assert.equal(configuredAllowed.status, 201);
+    assert.equal(configuredAllowed.headers.get("access-control-allow-origin"), "https://app.fate-ai.example");
+
+    const unconfiguredRejected = await client.request("/api/conversations", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://other.fate-ai.example" },
+      body: "{}",
+    });
+    assert.equal(unconfiguredRejected.status, 403);
+  } finally {
+    previousCors === undefined ? delete process.env.FATE_CORS_ORIGIN : process.env.FATE_CORS_ORIGIN = previousCors;
+  }
+}));
