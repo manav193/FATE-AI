@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { sanitizeErrorDetail } from "./adapters";
 
 const forbiddenDirectories = new Set([".git", ".fate-agent", ".fate-ai", "node_modules", "dist", "build", "coverage", ".next", ".vite"]);
 const allowedExtensions = new Set([".ts", ".tsx", ".js", ".jsx", ".json", ".md", ".css", ".html", ".yml", ".yaml"]);
@@ -142,29 +143,146 @@ export function codingAgentPrompt(task: string, snapshot: Awaited<ReturnType<typ
   };
 }
 
-export function parseAgentProposal(raw: string): ParsedAgentProposal {
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1];
-  const candidate = fenced ?? raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1);
-  let value: unknown;
-  try { value = JSON.parse(candidate); } catch { throw new Error("The selected model did not return a valid structured proposal"); }
-  if (!value || typeof value !== "object") throw new Error("The selected model returned an invalid proposal");
+export class AgentProposalError extends Error {}
+
+function stripReasoningBlocks(raw: string): string {
+  return raw
+    .replace(/<(?:think|thought|reasoning)\b[^>]*>[\s\S]*?<\/(?:think|thought|reasoning)>/gi, " ")
+    .replace(/<(?:think|thought|reasoning)\b[^>]*>[\s\S]*?(?=```|\{\s*"summary")/gi, " ")
+    .trim();
+}
+
+function scanBalancedJsonObjects(text: string): string[] {
+  const objects: string[] = [];
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let start = -1;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inString) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "\"") {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === "}" && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        objects.push(text.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  return objects;
+}
+
+function extractJsonCandidates(text: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (value: string) => {
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+
+  for (const match of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const inner = match[1]?.trim();
+    if (!inner) continue;
+    push(inner);
+    for (const obj of scanBalancedJsonObjects(inner)) push(obj);
+  }
+  for (const obj of scanBalancedJsonObjects(text)) {
+    push(obj);
+  }
+  return out;
+}
+
+function validateProposalObject(value: unknown): ParsedAgentProposal {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new AgentProposalError("The selected model returned an invalid proposal");
+  }
   const record = value as Record<string, unknown>;
-  if (typeof record.summary !== "string" || !record.summary.trim()) throw new Error("Proposal summary is missing");
-  if (!Array.isArray(record.changes) || record.changes.length < 1 || record.changes.length > 20) throw new Error("Proposal must contain between 1 and 20 changes");
+  if (typeof record.summary !== "string" || !record.summary.trim()) {
+    throw new AgentProposalError("Proposal summary is missing");
+  }
+  if (!Array.isArray(record.changes) || record.changes.length < 1 || record.changes.length > 20) {
+    throw new AgentProposalError("Proposal must contain between 1 and 20 changes");
+  }
   const changes = record.changes.map((item): ProposedChange => {
-    if (!item || typeof item !== "object") throw new Error("Proposal contains an invalid change");
+    if (!item || typeof item !== "object") throw new AgentProposalError("Proposal contains an invalid change");
     const change = item as Record<string, unknown>;
-    if (typeof change.path !== "string" || !["create", "update", "delete"].includes(String(change.operation))) throw new Error("Proposal contains an invalid file operation");
+    if (typeof change.path !== "string" || !["create", "update", "delete"].includes(String(change.operation))) {
+      throw new AgentProposalError("Proposal contains an invalid file operation");
+    }
     const operation = change.operation as ProposedChange["operation"];
-    if (operation !== "delete" && typeof change.content !== "string") throw new Error("Proposed writes require complete file content");
-    if (typeof change.content === "string" && (change.content.length > MAX_FILE_BYTES || change.content.includes("\0"))) throw new Error("Proposed file content is unsafe or too large");
+    if (operation !== "delete" && typeof change.content !== "string") {
+      throw new AgentProposalError("Proposed writes require complete file content");
+    }
+    if (typeof change.content === "string" && (change.content.length > MAX_FILE_BYTES || change.content.includes("\0"))) {
+      throw new AgentProposalError("Proposed file content is unsafe or too large");
+    }
     return { path: change.path.replaceAll("\\", "/"), operation, ...(operation === "delete" ? {} : { content: change.content as string }) };
   });
-  if (changes.reduce((total, change) => total + (change.content?.length ?? 0), 0) > 500_000) throw new Error("Proposal content is too large");
-  if (new Set(changes.map((change) => change.path.toLowerCase())).size !== changes.length) throw new Error("Proposal contains duplicate paths");
+  if (changes.reduce((total, change) => total + (change.content?.length ?? 0), 0) > 500_000) {
+    throw new AgentProposalError("Proposal content is too large");
+  }
+  if (new Set(changes.map((change) => change.path.toLowerCase())).size !== changes.length) {
+    throw new AgentProposalError("Proposal contains duplicate paths");
+  }
   const allowedCommands = new Set(["npm test", "npm run lint", "npm run build"]);
   const suggestedCommands = Array.isArray(record.suggestedCommands)
     ? record.suggestedCommands.filter((command): command is string => typeof command === "string" && allowedCommands.has(command))
     : [];
   return { summary: record.summary.trim().slice(0, 2_000), changes, suggestedCommands };
+}
+
+export function parseAgentProposal(
+  raw: string,
+  context?: { provider?: string; model?: string; requestId?: string },
+): ParsedAgentProposal {
+  const cleaned = stripReasoningBlocks(raw);
+  const candidates = extractJsonCandidates(cleaned);
+  let lastValidationError: AgentProposalError | null = null;
+
+  for (const candidate of candidates) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(candidate);
+    } catch {
+      continue;
+    }
+    try {
+      return validateProposalObject(parsed);
+    } catch (error) {
+      if (error instanceof AgentProposalError) {
+        lastValidationError = error;
+      }
+    }
+  }
+
+  const finalError = lastValidationError ?? new AgentProposalError("The selected model did not return a valid structured proposal");
+  console.warn(JSON.stringify({
+    level: "warn",
+    event: "agent_proposal_parse_error",
+    timestamp: new Date().toISOString(),
+    ...(context?.requestId ? { requestId: context.requestId } : {}),
+    ...(context?.provider ? { provider: context.provider } : {}),
+    ...(context?.model ? { model: context.model } : {}),
+    reason: finalError.message,
+    outputPreview: sanitizeErrorDetail(raw).slice(0, 200),
+  }));
+  throw finalError;
 }

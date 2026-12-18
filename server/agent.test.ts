@@ -37,3 +37,47 @@ test("agent output must be structured and command suggestions are allowlisted", 
   assert.deepEqual(proposal.suggestedCommands, ["npm test", "npm run build"]);
   assert.throws(() => parseAgentProposal("Here is an unstructured answer"), /structured proposal/);
 });
+
+test("parseAgentProposal extracts JSON cleanly from <think> blocks, markdown fences, and logs redacted failure warnings", () => {
+  const thinkAndFenced = [
+    "<think>Let me analyze {some_braces: true} inside reasoning first.\nMaybe edit src/safe.ts.</think>",
+    "Sure, here is the proposal:",
+    "```json",
+    JSON.stringify({
+      summary: "Extract through think + fence",
+      changes: [{ path: "src/safe.ts", operation: "create", content: "export const ok = 1;\n" }],
+      suggestedCommands: ["npm test"],
+    }),
+    "```",
+    "Hope that helps! {trailing_note}",
+  ].join("\n");
+
+  const parsedThink = parseAgentProposal(thinkAndFenced);
+  assert.equal(parsedThink.summary, "Extract through think + fence");
+  assert.equal(parsedThink.changes.length, 1);
+
+  const proseAndBraces = `Intro note {not: valid} before.\n{"summary":"Direct object","changes":[{"path":"a.ts","operation":"delete"}]}\nTrailing {invalid}`;
+  const parsedDirect = parseAgentProposal(proseAndBraces);
+  assert.equal(parsedDirect.summary, "Direct object");
+  assert.equal(parsedDirect.changes[0]?.operation, "delete");
+
+  const originalWarn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args: unknown[]) => warnings.push(args.map((a) => String(a)).join(" "));
+  try {
+    const secret = "sk-secret-token-value-123456";
+    assert.throws(
+      () => parseAgentProposal(`<think>thinking</think> Unable to output JSON with Bearer ${secret}`, { provider: "groq", model: "allam-2-7b", requestId: "req-parse-1" }),
+      /structured proposal/,
+    );
+    assert.equal(warnings.length, 1);
+    const parsedWarn = JSON.parse(warnings[0]) as Record<string, unknown>;
+    assert.equal(parsedWarn.event, "agent_proposal_parse_error");
+    assert.equal(parsedWarn.provider, "groq");
+    assert.equal(parsedWarn.model, "allam-2-7b");
+    assert.equal(String(parsedWarn.outputPreview).includes(secret), false);
+    assert.match(String(parsedWarn.outputPreview), /\[redacted\]/);
+  } finally {
+    console.warn = originalWarn;
+  }
+});

@@ -4,7 +4,7 @@ import { createHash,randomUUID } from "node:crypto";
 import path from "node:path";
 import { existsSync } from "node:fs";
 import { z } from "zod";
-import { codingAgentPrompt, parseAgentProposal, repositorySnapshot, workspaceRoot } from "./agent";
+import { AgentProposalError, codingAgentPrompt, parseAgentProposal, repositorySnapshot, workspaceRoot } from "./agent";
 import { allowedCommands, cancelCommand, commandStatus, executeCommand, proposeCommand } from "./commands";
 import { gitWorkspaceStatus } from "./git";
 import { providerOptions, routingAccounts, UnsupportedModelError } from "./model-routing";
@@ -528,18 +528,77 @@ export function createApp(dependencies: { conversations?: ConversationRepository
     const startedAt = Date.now();
     try {
       const snapshot = await repositorySnapshot(userWorkspace(response));
-      const routed = await routeChat(accounts, { ...codingAgentPrompt(parsed.data.task, snapshot), preferredAccountId: parsed.data.preferredAccountId, escalateToGemini: parsed.data.escalateToGemini }, tracker, workspaceId(response), { requestId: response.locals.requestId });
-      const structured = parseAgentProposal(routed.result.text);
+      const prompt = codingAgentPrompt(parsed.data.task, snapshot);
+      const maxProposalAttempts = 3;
+      let remainingAccounts = [...accounts];
+      let totalFailedAttempts = 0;
+      const proposalFailures: string[] = [];
+      let routed: Awaited<ReturnType<typeof routeChat>> | null = null;
+      let structured: ReturnType<typeof parseAgentProposal> | null = null;
+
+      for (let round = 0; round < maxProposalAttempts && remainingAccounts.length > 0; round += 1) {
+        const candidateResult = await routeChat(
+          remainingAccounts,
+          {
+            ...prompt,
+            ...(round === 0 && parsed.data.preferredAccountId ? { preferredAccountId: parsed.data.preferredAccountId } : {}),
+            escalateToGemini: parsed.data.escalateToGemini,
+          },
+          tracker,
+          workspaceId(response),
+          { requestId: response.locals.requestId },
+        );
+        totalFailedAttempts += candidateResult.attempts.length;
+        try {
+          structured = parseAgentProposal(candidateResult.result.text, {
+            provider: candidateResult.result.provider,
+            model: candidateResult.result.model,
+            requestId: response.locals.requestId,
+          });
+          routed = candidateResult;
+          break;
+        } catch (parseError) {
+          const isProposalFailure = parseError instanceof AgentProposalError || parseError instanceof Error;
+          if (!isProposalFailure) throw parseError;
+          proposalFailures.push(`${candidateResult.result.provider}:${candidateResult.result.model} invalid_proposal`);
+          totalFailedAttempts += 1;
+          const failedModelKey = `${candidateResult.result.provider}:${candidateResult.result.model}`;
+          const failedAttemptIds = new Set(candidateResult.attempts.map((item) => item.accountId));
+          remainingAccounts = remainingAccounts.filter(
+            (account) => `${account.provider}:${account.model}` !== failedModelKey && !failedAttemptIds.has(account.id),
+          );
+          if (round + 1 >= maxProposalAttempts || !remainingAccounts.length) {
+            throw parseError;
+          }
+          console.info(JSON.stringify({
+            level: "info",
+            event: "agent_proposal_failover",
+            timestamp: new Date().toISOString(),
+            requestId: response.locals.requestId || "",
+            fromProvider: candidateResult.result.provider,
+            fromModel: candidateResult.result.model,
+            nextProvider: remainingAccounts[0].provider,
+            nextModel: remainingAccounts[0].model,
+          }));
+        }
+      }
+
+      if (!routed || !structured) {
+        throw new Error("The selected model did not return a valid structured proposal");
+      }
+
       const proposal = await createProposal(snapshot.root, structured, workspacePrincipal(response));
       const git = await gitWorkspaceStatus(snapshot.root);
       const latencyMs = Date.now() - startedAt;
-      recordRequest(true, latencyMs, routed.attempts.length);
-      if (authEnabled) security.recordUsage({ userId: userId(response),workspaceId:workspaceId(response), requestId: response.locals.requestId || randomUUID(), kind: "agent", provider: routed.result.provider, model: routed.result.model, accountId: routed.result.accountId, agentRunId: proposal.id, status: "success", latencyMs, failoverAttempts: routed.attempts.length, ...routed.result.usage, ...await verifiedUsageCost(routed.result) });
+      const fallbackUsed = routed.fallbackUsed || proposalFailures.length > 0;
+      const combinedFallbackReason = [routed.fallbackReason, proposalFailures[0]].filter(Boolean).join("; ") || undefined;
+      recordRequest(true, latencyMs, totalFailedAttempts);
+      if (authEnabled) security.recordUsage({ userId: userId(response),workspaceId:workspaceId(response), requestId: response.locals.requestId || randomUUID(), kind: "agent", provider: routed.result.provider, model: routed.result.model, accountId: routed.result.accountId, agentRunId: proposal.id, status: "success", latencyMs, failoverAttempts: totalFailedAttempts, ...routed.result.usage, ...await verifiedUsageCost(routed.result) });
       response.json({
         proposal,
         repository: snapshot.rootName,
         filesScanned: snapshot.files,
-        route: { provider: routed.result.provider, accountId: routed.result.accountId, model: routed.result.model, failedAttempts: routed.attempts.length, fallbackUsed: routed.fallbackUsed, ...(routed.fallbackReason ? { fallbackReason: routed.fallbackReason } : {}), latencyMs },
+        route: { provider: routed.result.provider, accountId: routed.result.accountId, model: routed.result.model, failedAttempts: totalFailedAttempts, fallbackUsed, ...(combinedFallbackReason ? { fallbackReason: combinedFallbackReason } : {}), latencyMs },
         git,
         mode: "awaiting-approval",
       });
@@ -556,7 +615,11 @@ export function createApp(dependencies: { conversations?: ConversationRepository
 
   app.post("/api/agent/proposals/:id/apply", async (request, response) => {
     if (!idSchema.safeParse(request.params.id).success) { response.status(400).json({ error: "Invalid proposal ID" }); return; }
-    try { response.json(await applyProposal(request.params.id, workspacePrincipal(response))); }
+    try {
+      const applied = await applyProposal(request.params.id, workspacePrincipal(response));
+      const git = await gitWorkspaceStatus(userWorkspace(response));
+      response.json({ ...applied, git });
+    }
     catch (error) { response.status(409).json({ error: error instanceof Error ? error.message : "Proposal could not be applied" }); }
   });
 
@@ -568,7 +631,11 @@ export function createApp(dependencies: { conversations?: ConversationRepository
 
   app.post("/api/agent/rollbacks/:id", async (request, response) => {
     if (!idSchema.safeParse(request.params.id).success) { response.status(400).json({ error: "Invalid rollback ID" }); return; }
-    try { response.json(await rollbackApply(request.params.id, workspacePrincipal(response))); }
+    try {
+      const rolled = await rollbackApply(request.params.id, workspacePrincipal(response));
+      const git = await gitWorkspaceStatus(userWorkspace(response));
+      response.json({ ...rolled, git });
+    }
     catch (error) { response.status(409).json({ error: error instanceof Error ? error.message : "Rollback failed" }); }
   });
 

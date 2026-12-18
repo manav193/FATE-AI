@@ -75,10 +75,19 @@ function isGeneralInstructModel(modelId: string): boolean {
   return /\b(?:instruct|chat|versatile|flash|coder|pro|turbo|plus|it)\b/i.test(modelId);
 }
 
+function codingStrengthScore(modelId: string): number {
+  const lower = modelId.toLowerCase();
+  if (/(?:qwen2\.5-coder|codestral|devstral|deepseek-coder|north-mini-code|starcoder|\bcoder\b)/.test(lower)) return -30;
+  if (/(?:gemma-4-(?:26b|31b)|mistral-small|qwen4|nemotron-3\.5-(?:super|lightning)|nemotron-3-super|deepseek-v4)/.test(lower)) return -20;
+  if (/(?:allam|laguna-xs|1\.7b|\b[12]b\b)/.test(lower)) return 40;
+  return 0;
+}
+
 function sortDynamicModels(models: UnifiedCatalogModel[], capability: "chat" | "coding"): UnifiedCatalogModel[] {
   return [...models].sort((left, right) =>
     Number(Boolean(right.loaded)) - Number(Boolean(left.loaded))
     || Number(isUltraLargeSlowModel(left.modelId)) - Number(isUltraLargeSlowModel(right.modelId))
+    || (capability === "coding" ? codingStrengthScore(left.modelId) - codingStrengthScore(right.modelId) : 0)
     || extractModelVersionScore(right.modelId) - extractModelVersionScore(left.modelId)
     || Number(isPreviewOrExperimentalModel(left.modelId)) - Number(isPreviewOrExperimentalModel(right.modelId))
     || (capability === "coding" ? Number(right.capabilities.includes("coding")) - Number(left.capabilities.includes("coding")) : 0)
@@ -211,6 +220,14 @@ export async function providerOptions(
     }
   }
 
+  if (capability === "coding") {
+    results.sort((left, right) => {
+      const scoreDiff = codingStrengthScore(left.model) - codingStrengthScore(right.model);
+      if (scoreDiff !== 0) return scoreDiff;
+      return left.priority - right.priority;
+    });
+  }
+
   return results;
 }
 
@@ -283,10 +300,15 @@ export async function routingAccounts(
     if (account.provider === "openrouter") {
       const model = openRouterMetadata.get(account.model);
       if (model?.available && model?.free && model.capabilities.includes("chat") && (capability === "chat" || model.outputModalities.every((item) => item === "text"))) {
-        eligible.push(isUltraLargeSlowModel(account.model) ? { ...account, priority: account.priority + 50 } : account);
+        const codingShift = capability === "coding" ? codingStrengthScore(account.model) : 0;
+        const slowShift = isUltraLargeSlowModel(account.model) ? 50 : 0;
+        const effectivePriority = account.priority + slowShift + codingShift;
+        eligible.push(effectivePriority === account.priority ? account : { ...account, priority: effectivePriority });
       }
     } else {
-      const effectivePriority = !shortlist && isUltraLargeSlowModel(account.model) ? account.priority + 50 : account.priority;
+      const codingShift = capability === "coding" ? codingStrengthScore(account.model) : 0;
+      const slowShift = !shortlist && isUltraLargeSlowModel(account.model) ? 50 : 0;
+      const effectivePriority = account.priority + slowShift + codingShift;
       eligible.push(effectivePriority === account.priority ? account : { ...account, priority: effectivePriority });
     }
   }
@@ -329,7 +351,7 @@ export async function routingAccounts(
             id: modelIndex === 0 && keyIndex === 0 ? keyAccount.id : `${keyAccount.id}:${modelIndex + 1}:${keyIndex + 1}`,
             keyId,
             model: model.modelId,
-            priority: keyAccount.priority + modelIndex * 0.1 + keyIndex * 0.01,
+            priority: keyAccount.priority + modelIndex * 0.1 + keyIndex * 0.01 + (capability === "coding" ? codingStrengthScore(model.modelId) : 0),
           });
         }
       }

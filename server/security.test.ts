@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import {mkdtemp,rm} from "node:fs/promises";
+import {execFileSync} from "node:child_process";
+import {mkdir,mkdtemp,rm,writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type {Server} from "node:http";
 import {createApp} from "./app";
 import {resetUnifiedModelCatalogCacheForTests} from "./model-catalog";
+import {providerOptions,routingAccounts} from "./model-routing";
 import {resetOpenRouterModelCacheForTests} from "./openrouter-models";
 import {SecurityStore,validateProviderBaseUrl} from "./security-store";
 import {cookieOptions} from "./security";
@@ -606,5 +608,110 @@ test("persists runtime 404/model_unavailable evictions in SQLite across store an
     prevOllama === undefined ? delete process.env.OLLAMA_ENABLED : (process.env.OLLAMA_ENABLED = prevOllama);
     resetUnifiedModelCatalogCacheForTests();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("coding agent prioritizes strong coding models, fails over on invalid proposal prose, and returns live git status", async () => {
+  const workspacesRoot = await mkdtemp(path.join(tmpdir(), "fate-agent-failover-"));
+  const prevWorkspacesRoot = process.env.FATE_AGENT_WORKSPACES_ROOT;
+  const prevGroq = process.env.GROQ_API_KEY;
+  const prevGroqModels = process.env.GROQ_MODELS;
+  const prevCfAcct = process.env.CLOUDFLARE_ACCOUNT_ID;
+  const prevCfTok = process.env.CLOUDFLARE_API_TOKEN;
+  const prevCfModels = process.env.CLOUDFLARE_MODELS;
+  const prevOllama = process.env.OLLAMA_ENABLED;
+  const originalFetch = globalThis.fetch;
+
+  process.env.FATE_AGENT_WORKSPACES_ROOT = workspacesRoot;
+  process.env.GROQ_API_KEY = "gsk_agent_failover_test";
+  process.env.GROQ_MODELS = "allam-2-7b";
+  process.env.CLOUDFLARE_ACCOUNT_ID = "cf-agent-acct";
+  process.env.CLOUDFLARE_API_TOKEN = "cf_agent_failover_token";
+  process.env.CLOUDFLARE_MODELS = "@cf/qwen/qwen2.5-coder-32b-instruct";
+  process.env.OLLAMA_ENABLED = "false";
+  resetUnifiedModelCatalogCacheForTests();
+
+  const codingDispatched: string[] = [];
+  let localBaseUrl = "";
+
+  try {
+    // Priority check: qwen2.5-coder-32b-instruct ranks ahead of tiny allam-2-7b for coding even though Groq has lower base priority (10 < 30)
+    const codingOpts = await providerOptions("coding");
+    const codingRouteModels = (await routingAccounts("coding")).map((item) => item.model);
+    assert.equal(codingOpts[0]?.model, "@cf/qwen/qwen2.5-coder-32b-instruct");
+    assert.equal(codingRouteModels[0], "@cf/qwen/qwen2.5-coder-32b-instruct");
+    assert.equal(codingRouteModels[1], "allam-2-7b");
+
+    await withApi(async (baseUrl) => {
+      localBaseUrl = baseUrl;
+      const client = await register(baseUrl, "coding-failover@example.com");
+      const repoDir = path.join(workspacesRoot, client.workspaceId);
+      await mkdir(path.join(repoDir, "src"), { recursive: true });
+      await writeFile(path.join(repoDir, "src", "index.ts"), "export const x = 1;\n", "utf8");
+      execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+
+      globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith(localBaseUrl)) return originalFetch(input, init);
+        const payload = init?.body ? (JSON.parse(String(init.body)) as { model?: string }) : {};
+        codingDispatched.push(`${url.includes("cloudflare") ? "cloudflare" : "groq"}:${payload.model || ""}`);
+        if (url.includes("cloudflare")) {
+          // 1st coding model returns unstructured prose with HTTP 200
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: "Here is my explanation instead of JSON." } }] }),
+            { status: 200 },
+          );
+        }
+        // 2nd model wraps fenced JSON inside <think>...</think>
+        return new Response(
+          JSON.stringify({
+            choices: [{
+              message: {
+                content: `<think>Planning change for src/index.ts</think>\n\`\`\`json\n${JSON.stringify({
+                  summary: "Export y alongside x",
+                  changes: [{ path: "src/index.ts", operation: "update", content: "export const x = 1;\nexport const y = 2;\n" }],
+                  suggestedCommands: ["npm test"],
+                })}\n\`\`\``,
+              },
+            }],
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch;
+
+      const runRes = await client.request("/api/agent/run", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ task: "Export y from src/index.ts" }),
+      });
+      assert.equal(runRes.status, 200);
+      const body = await runRes.json() as {
+        proposal: { summary: string };
+        route: { provider: string; model: string; fallbackUsed: boolean; fallbackReason?: string };
+        git: { isRepository: boolean; branch: string | null };
+      };
+      assert.equal(body.proposal.summary, "Export y alongside x");
+      assert.equal(body.route.provider, "groq");
+      assert.equal(body.route.model, "allam-2-7b");
+      assert.equal(body.route.fallbackUsed, true);
+      assert.match(body.route.fallbackReason || "", /invalid_proposal/);
+      assert.equal(body.git.isRepository, true);
+      assert.equal(body.git.branch, "main");
+      assert.deepEqual(codingDispatched, [
+        "cloudflare:@cf/qwen/qwen2.5-coder-32b-instruct",
+        "groq:allam-2-7b",
+      ]);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    prevWorkspacesRoot === undefined ? delete process.env.FATE_AGENT_WORKSPACES_ROOT : (process.env.FATE_AGENT_WORKSPACES_ROOT = prevWorkspacesRoot);
+    prevGroq === undefined ? delete process.env.GROQ_API_KEY : (process.env.GROQ_API_KEY = prevGroq);
+    prevGroqModels === undefined ? delete process.env.GROQ_MODELS : (process.env.GROQ_MODELS = prevGroqModels);
+    prevCfAcct === undefined ? delete process.env.CLOUDFLARE_ACCOUNT_ID : (process.env.CLOUDFLARE_ACCOUNT_ID = prevCfAcct);
+    prevCfTok === undefined ? delete process.env.CLOUDFLARE_API_TOKEN : (process.env.CLOUDFLARE_API_TOKEN = prevCfTok);
+    prevCfModels === undefined ? delete process.env.CLOUDFLARE_MODELS : (process.env.CLOUDFLARE_MODELS = prevCfModels);
+    prevOllama === undefined ? delete process.env.OLLAMA_ENABLED : (process.env.OLLAMA_ENABLED = prevOllama);
+    resetUnifiedModelCatalogCacheForTests();
+    await rm(workspacesRoot, { recursive: true, force: true });
   }
 });

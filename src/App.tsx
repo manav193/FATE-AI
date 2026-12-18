@@ -489,6 +489,7 @@ function CodingAgentCore({ providers }: { providers: RuntimeProvider[] }) {
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<AgentResult | null>(null);
   const [workspaceGit, setWorkspaceGit] = useState<GitStatus | null>(null);
+  const [workspaceName, setWorkspaceName] = useState<string>("");
   const [error, setError] = useState("");
   const [action, setAction] = useState("");
   const [rollbackId, setRollbackId] = useState("");
@@ -498,9 +499,18 @@ function CodingAgentCore({ providers }: { providers: RuntimeProvider[] }) {
   const proposal = result?.proposal;
   const git = result?.git ?? workspaceGit;
   function log(message: string) { setActivity((current) => [...current.slice(-9), `${new Date().toLocaleTimeString()} — ${message}`]); }
+  function refreshWorkspace() {
+    apiFetch("/api/agent/workspace")
+      .then((response) => response.json())
+      .then((body: { workspace?: string; git?: GitStatus }) => {
+        if (body.workspace) setWorkspaceName(body.workspace);
+        setWorkspaceGit(body.git ?? null);
+      })
+      .catch(() => setWorkspaceGit(null));
+  }
 
   useEffect(() => {
-    apiFetch("/api/agent/workspace").then((response) => response.json()).then((body: { git?: GitStatus }) => setWorkspaceGit(body.git ?? null)).catch(() => setWorkspaceGit(null));
+    refreshWorkspace();
   }, []);
   useEffect(() => {
     if (!command || terminalCommandStates.has(command.state) || command.state === "pending_approval") return;
@@ -508,7 +518,10 @@ function CodingAgentCore({ providers }: { providers: RuntimeProvider[] }) {
       apiFetch(`/api/agent/commands/${command.id}`).then((response) => response.json()).then((body: { command?: AgentCommand }) => {
         if (!body.command) return;
         setCommand(body.command);
-        if (terminalCommandStates.has(body.command.state)) log(commandActuallyPassed(body.command.state, body.command.exitCode) ? `${body.command.command} passed with exit code 0.` : `${body.command.command} ended as ${body.command.state}${body.command.exitCode == null ? "." : ` with exit code ${body.command.exitCode}.`}`);
+        if (terminalCommandStates.has(body.command.state)) {
+          log(commandActuallyPassed(body.command.state, body.command.exitCode) ? `${body.command.command} passed with exit code 0.` : `${body.command.command} ended as ${body.command.state}${body.command.exitCode == null ? "." : ` with exit code ${body.command.exitCode}.`}`);
+          refreshWorkspace();
+        }
       }).catch(() => undefined);
     }, 750);
     return () => window.clearInterval(timer);
@@ -526,8 +539,12 @@ function CodingAgentCore({ providers }: { providers: RuntimeProvider[] }) {
       const response = await apiFetch("/api/agent/run", { method: "POST", signal: controller.signal, headers: { "content-type": "application/json" }, body: JSON.stringify({ task: submittedTask, preferredAccountId: preferredAccountId || undefined }) });
       const body = await response.json() as AgentResult & { error?: string };
       if (!response.ok || !body.proposal) throw new Error(body.error || "Coding agent returned no structured proposal");
-      setResult(body); setWorkspaceGit(body.git); setTask((current) => taskAfterSubmission(current, response.ok, Boolean(body.proposal)));
-      log(`Proposal ${body.proposal.id} created by ${body.route.provider}/${body.route.model}; awaiting approval.`);
+      setResult(body);
+      if (body.repository) setWorkspaceName(body.repository);
+      if (body.git) setWorkspaceGit(body.git);
+      else refreshWorkspace();
+      setTask((current) => taskAfterSubmission(current, response.ok, Boolean(body.proposal)));
+      log(`Proposal ${body.proposal.id} created by ${body.route.provider}/${body.route.model}${body.route.fallbackUsed ? " (after failover)" : ""}; awaiting approval.`);
     } catch (reason) {
       const message = reason instanceof DOMException && reason.name === "AbortError" ? "Proposal request cancelled in this browser." : reason instanceof Error ? reason.message : "Coding agent failed";
       setError(message); log(message);
@@ -539,9 +556,10 @@ function CodingAgentCore({ providers }: { providers: RuntimeProvider[] }) {
     setAction(kind); setError("");
     try {
       const response = await apiFetch(`/api/agent/proposals/${proposal.id}/${kind}`, { method: "POST" });
-      const body = await response.json() as { proposal?: AgentProposal; rollbackId?: string; backupDirectory?: string; error?: string };
+      const body = await response.json() as { proposal?: AgentProposal; rollbackId?: string; backupDirectory?: string; git?: GitStatus; error?: string };
       if (!response.ok || !body.proposal) throw new Error(body.error || `Could not ${kind} proposal`);
-      setResult((current) => current ? { ...current, proposal: body.proposal! } : current);
+      setResult((current) => current ? { ...current, proposal: body.proposal!, ...(body.git ? { git: body.git } : {}) } : current);
+      if (body.git) setWorkspaceGit(body.git);
       if (kind === "apply") { setRollbackId(body.rollbackId ?? ""); log(`Applied the exact reviewed proposal. Backup: ${body.backupDirectory}.`); }
       else log("Rejected proposal; no files were changed.");
     } catch (reason) { const message = reason instanceof Error ? reason.message : "Proposal action failed"; setError(message); log(message); }
@@ -553,9 +571,16 @@ function CodingAgentCore({ providers }: { providers: RuntimeProvider[] }) {
     setAction("rollback"); setError("");
     try {
       const response = await apiFetch(`/api/agent/rollbacks/${rollbackId}`, { method: "POST" });
-      const body = await response.json() as { rolledBack?: boolean; error?: string };
+      const body = await response.json() as { rolledBack?: boolean; git?: GitStatus; error?: string };
       if (!response.ok || !body.rolledBack) throw new Error(body.error || "Rollback failed");
-      setRollbackId(""); log("Rollback restored every file to its pre-apply content.");
+      setRollbackId("");
+      if (body.git) {
+        setWorkspaceGit(body.git);
+        setResult((current) => current ? { ...current, git: body.git! } : current);
+      } else {
+        refreshWorkspace();
+      }
+      log("Rollback restored every file to its pre-apply content.");
     } catch (reason) { const message = reason instanceof Error ? reason.message : "Rollback failed"; setError(message); log(message); }
     finally { setAction(""); }
   }
@@ -591,7 +616,7 @@ function CodingAgentCore({ providers }: { providers: RuntimeProvider[] }) {
   else if (error) editor = <div className="agent-error"><X size={20} /><strong>{error}</strong><span>Your task was preserved so you can retry.</span></div>;
   else editor = <div className="agent-placeholder"><Code2 size={30} /><h3>Review before write</h3><p>Describe a change. FATE returns a server-held diff that the browser cannot alter.</p></div>;
 
-  return <div className="agent-grid"><aside className="file-panel"><div className="panel-title"><span>WORKSPACE</span><GitBranch size={15} /></div><strong className="repo-name"><GitBranch size={15} /> {result?.repository || "Configured workspace"}</strong>{git && <div className="git-card"><span>{git.isRepository ? `Branch: ${git.branch}` : "Not a Git repository"}</span><strong className={git.dirty ? "warning" : "safe"}>{git.dirty ? `${git.changes.length} uncommitted path(s)` : "Working tree clean"}</strong>{git.isRepository && !git.dedicatedAgentBranch && <small>A dedicated codex/ or fate-agent/ branch is recommended before applying.</small>}</div>}<div className="file-tree">{result?.filesScanned.length ? result.filesScanned.map((file) => <span key={file}>{file}</span>) : <span>Files appear here after inspection.</span>}</div></aside><section className="editor-panel agent-output-panel"><div className="editor-tabs"><span className="active">review.diff</span>{result && <span>{result.route.provider.toUpperCase()} · {result.route.model}</span>}</div><div className="code-window agent-output">{editor}</div><div className="terminal-panel real-output"><div><ShieldCheck size={15} /><strong>{command ? command.command : "Activity log"}</strong><span>{command?.state ?? "real events"}</span></div><pre>{command?.output || activity.join("\n")}</pre></div></section><aside className="agent-panel"><div className="agent-heading"><span className="eyebrow">CODING AGENT</span><span className={running || action ? "running-badge" : "idle-badge"}>{running ? "PROPOSING" : action ? action.toUpperCase() : proposal?.status.toUpperCase() ?? "READY"}</span></div><h2>Safe coding workflow</h2><p>Proposal generation is read-only. Applying and each allowlisted command require distinct approvals.</p><form className="agent-form" onSubmit={runAgent}><label>Task<textarea rows={6} value={task} onChange={(event) => setTask(event.target.value)} disabled={running} placeholder="Example: Add validation and focused tests for the signup route." /></label><label>Coding model<select value={preferredAccountId} onChange={(event) => setPreferredAccountId(event.target.value)} disabled={running}><option value="">Auto failover</option>{providers.map((provider) => <option value={provider.id} key={provider.id}>{provider.provider.toUpperCase()} · {provider.model}</option>)}</select></label><button className="primary-button agent-run" disabled={running || task.trim().length < 3 || !providers.length}>{running ? <><Activity className="spin" size={17} /> Proposing</> : <><Code2 size={17} /> Generate proposal</>}</button></form>{proposal?.status === "pending" && <div className="approval-controls"><button className="primary-button" disabled={Boolean(action)} onClick={() => void decideProposal("apply")}><Check size={16} /> Apply reviewed diff</button><button className="secondary-button" disabled={Boolean(action)} onClick={() => void decideProposal("reject")}><X size={16} /> Reject</button></div>}{proposal?.status === "applied" && <div className="command-controls"><span className="eyebrow">ALLOWLISTED CHECKS</span>{["npm test", "npm run lint", "npm run build"].map((value) => <button className="secondary-button" key={value} disabled={command?.state === "running"} onClick={() => void requestCommand(value)}>{value}</button>)}{rollbackId && <button className="secondary-button rollback-button" disabled={Boolean(action) || command?.state === "running"} onClick={() => void rollback()}>Roll back applied files</button>}</div>}{command?.state === "pending_approval" && <div className="command-approval"><strong>Approve execution?</strong><span>{command.command}</span><button className="primary-button" onClick={() => void executeApprovedCommand()}>Approve & run</button><button className="secondary-button" onClick={() => void cancelApprovedCommand()}>Cancel</button></div>}{command?.state === "running" && <button className="secondary-button agent-run" onClick={() => void cancelApprovedCommand()}><X size={15} /> Cancel running command</button>}{error && proposal && <p className="inline-error">{error}</p>}<div className="approval-note"><ShieldCheck size={17} /><span>Secrets, Git internals, dependencies, generated output, lock files, binaries, symlinks, and outside paths are blocked.</span></div></aside></div>;
+  return <div className="agent-grid"><aside className="file-panel"><div className="panel-title"><span>WORKSPACE</span><GitBranch size={15} /></div><strong className="repo-name"><GitBranch size={15} /> {result?.repository || workspaceName || "Configured workspace"}</strong>{git && <div className="git-card"><span>{git.isRepository ? `Branch: ${git.branch}` : "Not a Git repository"}</span><strong className={git.dirty ? "warning" : "safe"}>{git.dirty ? `${git.changes.length} uncommitted path(s)` : "Working tree clean"}</strong>{git.isRepository && !git.dedicatedAgentBranch && <small>A dedicated codex/ or fate-agent/ branch is recommended before applying.</small>}</div>}<div className="file-tree">{result?.filesScanned.length ? result.filesScanned.map((file) => <span key={file}>{file}</span>) : <span>Files appear here after inspection.</span>}</div></aside><section className="editor-panel agent-output-panel"><div className="editor-tabs"><span className="active">review.diff</span>{result && <span>{result.route.provider.toUpperCase()} · {result.route.model}</span>}</div><div className="code-window agent-output">{editor}</div><div className="terminal-panel real-output"><div><ShieldCheck size={15} /><strong>{command ? command.command : "Activity log"}</strong><span>{command?.state ?? "real events"}</span></div><pre>{command?.output || activity.join("\n")}</pre></div></section><aside className="agent-panel"><div className="agent-heading"><span className="eyebrow">CODING AGENT</span><span className={running || action ? "running-badge" : "idle-badge"}>{running ? "PROPOSING" : action ? action.toUpperCase() : proposal?.status.toUpperCase() ?? "READY"}</span></div><h2>Safe coding workflow</h2><p>Proposal generation is read-only. Applying and each allowlisted command require distinct approvals.</p><form className="agent-form" onSubmit={runAgent}><label>Task<textarea rows={6} value={task} onChange={(event) => setTask(event.target.value)} disabled={running} placeholder="Example: Add validation and focused tests for the signup route." /></label><label>Coding model<select value={preferredAccountId} onChange={(event) => setPreferredAccountId(event.target.value)} disabled={running}><option value="">Auto failover</option>{providers.map((provider) => <option value={provider.id} key={provider.id}>{provider.provider.toUpperCase()} · {provider.model}</option>)}</select></label><button className="primary-button agent-run" disabled={running || task.trim().length < 3 || !providers.length}>{running ? <><Activity className="spin" size={17} /> Proposing</> : <><Code2 size={17} /> Generate proposal</>}</button></form>{proposal?.status === "pending" && <div className="approval-controls"><button className="primary-button" disabled={Boolean(action)} onClick={() => void decideProposal("apply")}><Check size={16} /> Apply reviewed diff</button><button className="secondary-button" disabled={Boolean(action)} onClick={() => void decideProposal("reject")}><X size={16} /> Reject</button></div>}{proposal?.status === "applied" && <div className="command-controls"><span className="eyebrow">ALLOWLISTED CHECKS</span>{["npm test", "npm run lint", "npm run build"].map((value) => <button className="secondary-button" key={value} disabled={command?.state === "running"} onClick={() => void requestCommand(value)}>{value}</button>)}{rollbackId && <button className="secondary-button rollback-button" disabled={Boolean(action) || command?.state === "running"} onClick={() => void rollback()}>Roll back applied files</button>}</div>}{command?.state === "pending_approval" && <div className="command-approval"><strong>Approve execution?</strong><span>{command.command}</span><button className="primary-button" onClick={() => void executeApprovedCommand()}>Approve & run</button><button className="secondary-button" onClick={() => void cancelApprovedCommand()}>Cancel</button></div>}{command?.state === "running" && <button className="secondary-button agent-run" onClick={() => void cancelApprovedCommand()}><X size={15} /> Cancel running command</button>}{error && proposal && <p className="inline-error">{error}</p>}<div className="approval-note"><ShieldCheck size={17} /><span>Secrets, Git internals, dependencies, generated output, lock files, binaries, symlinks, and outside paths are blocked.</span></div></aside></div>;
 }
 
 function CodingAgent({ providers: chatProviders }: { providers: RuntimeProvider[] }) {
