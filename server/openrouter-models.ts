@@ -57,8 +57,7 @@ function strings(value: unknown): string[] {
 function configuredModelIds(): string[] {
   const multiple = process.env.OPENROUTER_MODELS?.split(",").map((value) => value.trim()).filter(Boolean) ?? [];
   const single = process.env.OPENROUTER_MODEL?.trim();
-  const defaultModel = process.env.OPENROUTER_API_KEY && !multiple.length && !single ? "google/gemma-4-26b-a4b-it:free" : undefined;
-  return [...new Set([...multiple, ...(single ? [single] : []), ...(defaultModel ? [defaultModel] : [])])].slice(0, 50);
+  return [...new Set([...multiple, ...(single ? [single] : [])])].slice(0, 50);
 }
 function numericPrice(value: unknown): number | null {
   const parsed = typeof value === "string" || typeof value === "number" ? Number(value) : Number.NaN;
@@ -104,7 +103,7 @@ export function normalizeOpenRouterModel(model: OpenRouterModelPayload, programm
   const prompt = numericPrice(model.pricing?.prompt);
   const completion = numericPrice(model.pricing?.completion);
   const knownPrices = Object.values(model.pricing ?? {}).map(numericPrice).filter((value): value is number => value !== null);
-  const free = id.endsWith(":free") || (knownPrices.length > 0 && knownPrices.every((value) => value === 0));
+  const free = prompt === 0 && completion === 0 && knownPrices.length > 0 && knownPrices.every((value) => value === 0);
   const expirationDate = typeof model.expiration_date === "string" ? model.expiration_date : null;
   return {
     id,
@@ -207,6 +206,22 @@ export async function validatedOpenRouterModel(modelId:string,usage:"chat"|"codi
   const compatible=model.capabilities.includes("chat")&&(usage!=="coding"||model.outputModalities.every((item)=>item==="text"));
   if(!compatible)throw new Error(`OpenRouter model is not ${usage==="coding"?"Coding Agent":"chat"}-compatible`);
   return model;
+}
+
+export function markOpenRouterModelUnavailable(modelId: string): boolean {
+  if (!cached) return false;
+  let changed = false;
+  cached = {
+    ...cached,
+    models: cached.models.map((item) => {
+      if (item.id === modelId && item.available) {
+        changed = true;
+        return { ...item, available: false };
+      }
+      return item;
+    }),
+  };
+  return changed;
 }
 
 export function resetOpenRouterModelCacheForTests() { cached = null; cacheExpiresAt = 0; lastRefreshAttemptAt = 0; refreshPromise = null; }

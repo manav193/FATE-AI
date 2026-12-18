@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { LimitsTracker } from "./limits-tracker";
+import { isModelMarkedUnavailable, resetUnifiedModelCatalogCacheForTests } from "./model-catalog";
 import { NoRouteError, routeChat, routeChatStream, StreamCancelledError, StreamInterruptedError } from "./router";
 import type { ProviderAccount } from "./types";
 
@@ -411,5 +412,51 @@ test("protects Gemini credits by default and escalates Local Ollama -> Free Clou
     assert.deepEqual(calledProviders, ["ollama", "groq", "gemini"]);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test("marks 404 unavailable models, fails over with metadata, and logs structured events without secrets", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalInfo = console.info;
+  resetUnifiedModelCatalogCacheForTests();
+  const secretKey = "gsk_super_secret_must_never_leak_987654321";
+  const logs: string[] = [];
+  console.info = (...args: unknown[]) => {
+    logs.push(args.map((arg) => String(arg)).join(" "));
+  };
+
+  const pool: ProviderAccount[] = [
+    { id: "groq-bad", keyId: "env:groq:primary", label: "groq-primary", provider: "groq", apiKey: secretKey, model: "deprecated-model-404", priority: 10, enabled: true },
+    { id: "groq-good", keyId: "env:groq:primary", label: "groq-primary", provider: "groq", apiKey: secretKey, model: "live-model-ok", priority: 20, enabled: true },
+  ];
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/models")) {
+      return new Response(JSON.stringify({ data: [{ id: "live-model-ok" }] }), { status: 200 });
+    }
+    const payload = JSON.parse(String(init?.body || "{}")) as { model?: string };
+    if (payload.model === "deprecated-model-404") {
+      return new Response(JSON.stringify({ error: { message: "The model deprecated-model-404 does not exist" } }), { status: 404 });
+    }
+    return new Response(JSON.stringify({ choices: [{ message: { content: "recovered response" } }] }), { status: 200 });
+  };
+
+  try {
+    const routed = await routeChat(pool, { messages: [{ role: "user", content: "hello" }] }, new LimitsTracker(), undefined, { requestId: "req-test-404" });
+    assert.equal(routed.result.model, "live-model-ok");
+    assert.equal(routed.fallbackUsed, true);
+    assert.equal(routed.fallbackReason, "groq model_unavailable");
+    assert.equal(isModelMarkedUnavailable("groq", "deprecated-model-404"), true);
+
+    const parsedLogs = logs.map((line) => { try { return JSON.parse(line) as Record<string, unknown>; } catch { return null; } }).filter((v): v is Record<string, unknown> => Boolean(v));
+    assert.equal(logs.some((line) => line.includes(secretKey)), false);
+    assert.equal(parsedLogs.some((e) => e.event === "router_attempt" && e.requestId === "req-test-404" && e.model === "deprecated-model-404" && e.isFallback === false), true);
+    assert.equal(parsedLogs.some((e) => e.event === "router_failover" && e.requestId === "req-test-404" && e.reason === "model_unavailable" && e.statusCode === 404 && e.nextModel === "live-model-ok"), true);
+    assert.equal(parsedLogs.some((e) => e.event === "router_success" && e.requestId === "req-test-404" && e.model === "live-model-ok" && e.fallbackUsed === true), true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.info = originalInfo;
+    resetUnifiedModelCatalogCacheForTests();
   }
 });

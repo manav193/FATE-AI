@@ -90,3 +90,46 @@ test("allows loopback Vite dev/preview origins while rejecting disallowed cross-
     previousCors === undefined ? delete process.env.FATE_CORS_ORIGIN : process.env.FATE_CORS_ORIGIN = previousCors;
   }
 }));
+
+test("PUT /api/settings accepts valid runtime, discovered, and OpenRouter route IDs and rejects invalid ones", async () => {
+  const prevGroq = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "gsk_test_settings_validation_key";
+  try {
+    await withApi(async (baseUrl) => {
+      const client = await register(baseUrl, "route-settings@example.com");
+
+      for (const routeId of [
+        "ollama-local",
+        "groq-default",
+        "discover:groq:llama-3.3-70b-versatile",
+        "openrouter-model:vendor/model+plus:free",
+        null,
+      ]) {
+        const res = await client.request("/api/settings", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ preferredChatAccountId: routeId, preferredCodingAccountId: null }),
+        });
+        assert.equal(res.status, 200, `Expected ${String(routeId)} to be accepted`);
+        const body = await res.json() as { settings: { preferredChatAccountId: string | null } };
+        assert.equal(body.settings.preferredChatAccountId, routeId);
+      }
+
+      const unknownRoute = await client.request("/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ preferredChatAccountId: "does-not-belong-to-workspace", preferredCodingAccountId: null }),
+      });
+      assert.equal(unknownRoute.status, 400);
+
+      const badChars = await client.request("/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ preferredChatAccountId: "bad;route", preferredCodingAccountId: null, extra: true }),
+      });
+      assert.equal(badChars.status, 400);
+    });
+  } finally {
+    prevGroq === undefined ? delete process.env.GROQ_API_KEY : process.env.GROQ_API_KEY = prevGroq;
+  }
+});

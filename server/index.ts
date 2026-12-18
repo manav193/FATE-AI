@@ -1,6 +1,7 @@
 import "dotenv/config";
 import { createApp } from "./app";
-import { loadExternalProvidersEnv } from "./config";
+import { loadExternalProvidersEnv, loadProviderAccounts } from "./config";
+import { startCatalogScheduler, stopCatalogScheduler } from "./model-catalog";
 import { closeConversationDatabase } from "./sqlite-conversations";
 import { closeSecurityStore, securityStore } from "./security-store";
 
@@ -14,6 +15,7 @@ if (process.env.NODE_ENV !== "production" && process.env.FATE_DEV_SEED_EMAIL && 
 }
 const server = createApp().listen(port, host, () => {
   console.info(JSON.stringify({level:"info",event:"server_listening",host,port}));
+  startCatalogScheduler(() => loadProviderAccounts());
 });
 const sessionCleanup=setInterval(()=>{try{securityStore().cleanupExpiredSessions();}catch{/* readiness reports database failures */}},60*60_000);sessionCleanup.unref();
 
@@ -21,6 +23,7 @@ let shuttingDown=false;
 function shutdown() {
   if(shuttingDown)return;shuttingDown=true;
   clearInterval(sessionCleanup);
+  stopCatalogScheduler();
   server.close(() => { closeConversationDatabase(); closeSecurityStore(); process.exit(0); });
   setTimeout(()=>process.exit(1),10_000).unref();
 }

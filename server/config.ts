@@ -17,21 +17,6 @@ export const ALL_PROVIDERS: readonly ProviderName[] = [
   "openai-compatible",
 ];
 
-const defaults: Record<ProviderName, string> = {
-  openai: "gpt-4.1-mini",
-  openrouter: "google/gemma-4-26b-a4b-it:free",
-  groq: "llama-3.1-8b-instant",
-  gemini: "gemini-2.5-flash",
-  anthropic: "claude-sonnet-4-20250514",
-  cerebras: "llama-3.3-70b",
-  mistral: "mistral-small-latest",
-  cloudflare: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-  nvidia: "meta/llama-3.1-70b-instruct",
-  sambanova: "Meta-Llama-3.3-70B-Instruct",
-  ollama: "qwen2.5-coder:7b",
-  "openai-compatible": "gpt-4o-mini",
-};
-
 export const defaultProviderBaseUrls: Partial<Record<ProviderName, string>> = {
   openai: "https://api.openai.com",
   openrouter: "https://openrouter.ai/api",
@@ -182,7 +167,7 @@ function fromEnvironment(): ProviderAccount[] {
       source: "local",
       provider: "ollama",
       apiKey: "ollama-local",
-      model: process.env.OLLAMA_MODEL?.trim() || defaults.ollama,
+      model: process.env.OLLAMA_MODEL?.trim() || "",
       priority: 5,
       enabled: true,
       baseUrl: (process.env.OLLAMA_BASE_URL?.trim() || defaultProviderBaseUrls.ollama!).replace(/\/+$/, ""),
@@ -200,11 +185,16 @@ function fromEnvironment(): ProviderAccount[] {
       .map((model) => model.trim())
       .filter(Boolean)
       .slice(0, 25);
-    const models = [...new Set(configuredModels?.length ? configuredModels : [process.env.OPENROUTER_MODEL || defaults.openrouter])];
+    const singleModel = process.env.OPENROUTER_MODEL?.trim();
+    const models = configuredModels?.length
+      ? [...new Set(configuredModels)]
+      : singleModel
+        ? [singleModel]
+        : [""];
     for (const [keyIndex, keyEntry] of openRouterKeys.entries()) {
       const keyId = keyIndex === 0 && keyEntry.label === "openrouter-default" ? "env:openrouter:default" : `env:openrouter:${keyEntry.label}`;
       for (const [modelIndex, model] of models.entries()) {
-        const isFree = model.endsWith(":free");
+        const isFree = !model || model.endsWith(":free");
         accounts.push({
           id: keyIndex === 0 ? `openrouter-${modelIndex + 1}` : `openrouter-${keyIndex + 1}-${modelIndex + 1}`,
           keyId,
@@ -234,7 +224,7 @@ function fromEnvironment(): ProviderAccount[] {
       source: "env",
       provider: "cloudflare",
       apiKey: cfToken,
-      model: process.env.CLOUDFLARE_MODEL?.trim() || defaults.cloudflare,
+      model: process.env.CLOUDFLARE_MODEL?.trim() || "",
       priority: 30,
       enabled: true,
       baseUrl: `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/ai`,
@@ -271,7 +261,7 @@ function fromEnvironment(): ProviderAccount[] {
         source: "env",
         provider: entry.provider,
         apiKey: keyEntry.apiKey,
-        model: entry.model?.trim() || defaults[entry.provider],
+        model: entry.model?.trim() || "",
         priority: entry.basePriority + index,
         enabled: true,
         baseUrl: defaultProviderBaseUrls[entry.provider],
@@ -293,7 +283,7 @@ function fromEnvironment(): ProviderAccount[] {
         source: "env",
         provider: "openai-compatible",
         apiKey: keyEntry.apiKey,
-        model: process.env.OPENAI_COMPATIBLE_MODEL?.trim() || defaults["openai-compatible"],
+        model: process.env.OPENAI_COMPATIBLE_MODEL?.trim() || "",
         priority: 140 + index,
         enabled: true,
         baseUrl: compatBaseUrl.replace(/\/+$/, ""),
@@ -328,7 +318,7 @@ function fromJson(value: string): ProviderAccount[] {
       source: provider === "ollama" ? "local" : "env",
       provider,
       apiKey,
-      model: typeof account.model === "string" ? account.model : defaults[provider],
+      model: typeof account.model === "string" ? account.model : "",
       priority: typeof account.priority === "number" ? account.priority : (index + 1) * 10,
       enabled: account.enabled !== false,
       baseUrl: typeof account.baseUrl === "string" ? account.baseUrl : defaultProviderBaseUrls[provider],
@@ -351,7 +341,16 @@ export function loadProviderAccounts(): ProviderAccount[] {
 
 export const providerTimeoutMs = Math.max(5_000, Number(process.env.PROVIDER_TIMEOUT_MS) || 45_000);
 export const ollamaDiscoveryTimeoutMs = Math.min(10_000, Math.max(500, Number(process.env.OLLAMA_TIMEOUT_MS) || 2_000));
-export const discoveryCacheTtlMs = Math.min(60 * 60_000, Math.max(30_000, Number(process.env.DISCOVERY_CACHE_TTL_MS) || 15 * 60_000));
+export function modelRefreshMinutes() {
+  const parsed = Number(process.env.FATE_MODEL_REFRESH_MINUTES);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.min(1440, Math.max(1, Math.round(parsed))) : 30;
+}
+export function modelRefreshIntervalMs() {
+  return modelRefreshMinutes() * 60_000;
+}
+export const discoveryCacheTtlMs = process.env.DISCOVERY_CACHE_TTL_MS
+  ? Math.min(24 * 60 * 60_000, Math.max(30_000, Number(process.env.DISCOVERY_CACHE_TTL_MS) || 30 * 60_000))
+  : modelRefreshIntervalMs();
 export function chatConcurrencyLimit() { return Math.min(10, Math.max(1, Number(process.env.FATE_CHAT_CONCURRENCY_PER_USER) || 2)); }
 export function chatMaxOutputBytes() { return Math.min(192 * 1024, Math.max(8 * 1024, Number(process.env.FATE_CHAT_MAX_OUTPUT_BYTES) || 48 * 1024)); }
 export function streamCheckpointMs(){return Math.min(5_000,Math.max(250,Number(process.env.FATE_STREAM_CHECKPOINT_MS)||750));}

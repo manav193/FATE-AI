@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { defaultProviderBaseUrls, discoveryCacheTtlMs, ollamaDiscoveryTimeoutMs } from "./config";
+import { defaultProviderBaseUrls, discoveryCacheTtlMs, modelRefreshIntervalMs, ollamaDiscoveryTimeoutMs } from "./config";
 import { keyIdForAccount } from "./limits-tracker";
-import { getOpenRouterModelCatalog, openRouterModelAccountPrefix, type ModelCapability } from "./openrouter-models";
+import { getOpenRouterModelCatalog, markOpenRouterModelUnavailable, openRouterModelAccountPrefix, type ModelCapability } from "./openrouter-models";
 import type { ProviderAccount, ProviderName } from "./types";
 
 export const discoveredModelAccountPrefix = "discover:";
@@ -36,6 +36,9 @@ export interface ProviderDiscoveryStatus {
   loadedModels?: string[];
   message?: string;
   fetchedAt: string | null;
+  lastRefreshedAt: string | null;
+  stale: boolean;
+  source: "live";
 }
 
 export interface UnifiedModelCatalog {
@@ -51,6 +54,47 @@ interface CacheEntry<T> {
 }
 
 const providerCatalogCache = new Map<string, CacheEntry<{ models: UnifiedCatalogModel[]; status: ProviderDiscoveryStatus }>>();
+const lastGoodProviderSnapshot = new Map<string, { models: UnifiedCatalogModel[]; status: ProviderDiscoveryStatus }>();
+let lastGoodOllamaSnapshot: { online: boolean; models: UnifiedCatalogModel[]; loadedModels: string[]; status: ProviderDiscoveryStatus } | null = null;
+const unavailableModels = new Map<string, number>();
+const lastThrottledRefreshAt = new Map<ProviderName, number>();
+const MODEL_UNAVAILABLE_TTL_MS = 5 * 60_000;
+const THROTTLED_REFRESH_MIN_INTERVAL_MS = 30_000;
+let catalogRefreshTimer: ReturnType<typeof setInterval> | null = null;
+let catalogStartupTimer: ReturnType<typeof setTimeout> | null = null;
+
+function unavailableKey(provider: ProviderName, modelId: string): string {
+  return `${provider}:${modelId}`;
+}
+
+export function isModelMarkedUnavailable(provider: ProviderName, modelId: string): boolean {
+  const expiresAt = unavailableModels.get(unavailableKey(provider, modelId));
+  if (!expiresAt) return false;
+  if (expiresAt <= Date.now()) {
+    unavailableModels.delete(unavailableKey(provider, modelId));
+    return false;
+  }
+  return true;
+}
+
+function applyUnavailableOverlay(models: UnifiedCatalogModel[]): UnifiedCatalogModel[] {
+  return models.map((model) =>
+    isModelMarkedUnavailable(model.provider, model.modelId)
+      ? { ...model, available: false }
+      : model,
+  );
+}
+
+function clearUnavailableForProvider(provider: ProviderName, recentlyEvictedThresholdMs = 15_000) {
+  const now = Date.now();
+  for (const [key, expiresAt] of unavailableModels.entries()) {
+    if (!key.startsWith(`${provider}:`)) continue;
+    const createdAt = expiresAt - MODEL_UNAVAILABLE_TTL_MS;
+    if (now - createdAt >= recentlyEvictedThresholdMs) {
+      unavailableModels.delete(key);
+    }
+  }
+}
 
 function cacheKey(provider: ProviderName, baseUrl: string, apiKey: string) {
   const keyHash = createHash("sha256").update(apiKey || "").digest("hex").slice(0, 12);
@@ -116,38 +160,50 @@ function defaultPricingLabel(provider: ProviderName): string {
   return "Estimated / Header-tracked";
 }
 
-function configuredModelsFallback(provider: ProviderName, accounts: ProviderAccount[]): UnifiedCatalogModel[] {
-  const providerAccounts = accounts.filter((account) => account.provider === provider);
-  const keyCount = uniqueKeyCount(accounts, provider);
-  const seen = new Set<string>();
-  const models: UnifiedCatalogModel[] = [];
-  for (const account of providerAccounts) {
-    if (seen.has(account.model)) continue;
-    seen.add(account.model);
-    const caps = classifyByName(account.model);
-    const isLocal = provider === "ollama";
-    models.push({
-      id: `${provider}:${account.model}`,
-      modelId: account.model,
-      routeId: provider === "openrouter" ? `${openRouterModelAccountPrefix}${account.model}` : `${discoveredModelAccountPrefix}${provider}:${account.model}`,
-      name: account.model,
-      description: `Configured ${provider} model`,
-      provider,
-      vendor: account.model.includes("/") ? account.model.split("/", 1)[0] : provider,
-      capabilities: caps.length ? caps : ["chat", "coding"],
-      contextLength: 0,
-      inputModalities: caps.includes("vision") ? ["text", "image"] : ["text"],
-      outputModalities: ["text"],
-      supportedParameters: [],
-      pricingLabel: defaultPricingLabel(provider),
-      free: isFreePoolProvider(provider) || account.model.endsWith(":free"),
-      local: isLocal,
-      available: true,
-      configuredKeyCount: keyCount,
-      source: "configured",
-    });
+function emptyOrStaleProviderResult(
+  provider: ProviderName,
+  key: string | null,
+  message: string,
+  statusKind: "degraded" | "offline" = "degraded",
+): { models: UnifiedCatalogModel[]; status: ProviderDiscoveryStatus } {
+  const previous = key ? lastGoodProviderSnapshot.get(key) : undefined;
+  if (previous) {
+    const models = applyUnavailableOverlay(previous.models);
+    const value = {
+      models,
+      status: {
+        ...previous.status,
+        status: statusKind,
+        modelCount: models.length,
+        message,
+        stale: true,
+        source: "live" as const,
+      },
+    };
+    if (key) providerCatalogCache.set(key, { value, expiresAt: Date.now() + 60_000 });
+    return value;
   }
-  return models;
+  const value = {
+    models: [],
+    status: {
+      provider,
+      status: statusKind,
+      modelCount: 0,
+      message,
+      fetchedAt: null,
+      lastRefreshedAt: null,
+      stale: true,
+      source: "live" as const,
+    },
+  };
+  if (key) providerCatalogCache.set(key, { value, expiresAt: Date.now() + 60_000 });
+  return value;
+}
+
+function errorSummary(error: unknown, fallback: string): string {
+  if (error instanceof DOMException && error.name === "AbortError") return `${fallback} (timed out)`;
+  if (error instanceof Error && /^HTTP \d{3}$/.test(error.message)) return `${fallback} (${error.message})`;
+  return fallback;
 }
 
 async function discoverGeminiModels(accounts: ProviderAccount[], forceRefresh: boolean, signal?: AbortSignal) {
@@ -157,7 +213,7 @@ async function discoverGeminiModels(accounts: ProviderAccount[], forceRefresh: b
   const key = cacheKey("gemini", baseUrl, apiKey);
   const cached = providerCatalogCache.get(key);
   if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
-    return cached.value;
+    return { ...cached.value, models: applyUnavailableOverlay(cached.value.models) };
   }
 
   const keyCount = uniqueKeyCount(accounts, "gemini");
@@ -199,40 +255,32 @@ async function discoverGeminiModels(accounts: ProviderAccount[], forceRefresh: b
         pricingLabel: "Estimated / Header-tracked",
         free: false,
         local: false,
-        available: true,
+        available: !isModelMarkedUnavailable("gemini", modelId),
         configuredKeyCount: keyCount,
         source: "gemini",
       });
     }
 
-    const fallback = configuredModelsFallback("gemini", accounts);
-    const seenIds = new Set(models.map((m) => m.modelId));
-    for (const item of fallback) if (!seenIds.has(item.modelId)) models.push(item);
-
+    clearUnavailableForProvider("gemini");
+    const overlaid = applyUnavailableOverlay(models);
     const nowIso = new Date().toISOString();
     const result = {
-      models,
+      models: overlaid,
       status: {
         provider: "gemini" as const,
         status: "online" as const,
-        modelCount: models.length,
+        modelCount: overlaid.length,
         fetchedAt: nowIso,
+        lastRefreshedAt: nowIso,
+        stale: false,
+        source: "live" as const,
       },
     };
+    lastGoodProviderSnapshot.set(key, result);
     providerCatalogCache.set(key, { value: result, expiresAt: Date.now() + discoveryCacheTtlMs });
     return result;
-  } catch {
-    const fallback = configuredModelsFallback("gemini", accounts);
-    return {
-      models: fallback,
-      status: {
-        provider: "gemini" as const,
-        status: "degraded" as const,
-        modelCount: fallback.length,
-        message: "Gemini live model discovery failed; showing configured models",
-        fetchedAt: null,
-      },
-    };
+  } catch (error) {
+    return emptyOrStaleProviderResult("gemini", key, errorSummary(error, "Gemini live model discovery failed"));
   }
 }
 
@@ -246,17 +294,13 @@ async function discoverOpenAiCompatibleModels(
   const baseUrl = (providerAccounts[0]?.baseUrl || defaultProviderBaseUrls[provider] || "").replace(/\/+$/, "");
   const apiKey = providerAccounts[0]?.apiKey || "";
   if (!baseUrl) {
-    const fallback = configuredModelsFallback(provider, accounts);
-    return {
-      models: fallback,
-      status: { provider, status: "degraded" as const, modelCount: fallback.length, message: "No base URL configured", fetchedAt: null },
-    };
+    return emptyOrStaleProviderResult(provider, null, "No base URL configured");
   }
 
   const key = cacheKey(provider, baseUrl, apiKey);
   const cached = providerCatalogCache.get(key);
   if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
-    return cached.value;
+    return { ...cached.value, models: applyUnavailableOverlay(cached.value.models) };
   }
 
   const keyCount = uniqueKeyCount(accounts, provider);
@@ -266,7 +310,7 @@ async function discoverOpenAiCompatibleModels(
       { accept: "application/json", ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
       8_000,
       signal,
-    ) as { data?: Array<{ id?: unknown; owned_by?: unknown; context_window?: unknown; context_length?: unknown; active?: unknown }> };
+    ) as { data?: Array<{ id?: unknown; owned_by?: unknown; context_window?: unknown; context_length?: unknown; active?: unknown; type?: unknown; modality?: unknown }> };
 
     const raw = Array.isArray(payload?.data) ? payload.data : [];
     const models: UnifiedCatalogModel[] = [];
@@ -276,7 +320,13 @@ async function discoverOpenAiCompatibleModels(
       if (!modelId || !DISCOVER_MODEL_ID_PATTERN.test(modelId)) continue;
       if (item.active === false) continue;
 
+      const metaType = typeof item.type === "string" ? item.type.toLowerCase() : "";
+      const metaModality = typeof item.modality === "string" ? item.modality.toLowerCase() : "";
+      if (/(?:embed|audio|speech|whisper|tts|image|rerank|moderation)/.test(`${metaType} ${metaModality}`)) continue;
+
       const caps = classifyByName(modelId);
+      if (!caps.includes("chat")) continue;
+
       const contextLength = typeof item.context_window === "number"
         ? item.context_window
         : typeof item.context_length === "number"
@@ -294,45 +344,37 @@ async function discoverOpenAiCompatibleModels(
         capabilities: caps,
         contextLength: Number.isFinite(contextLength) ? contextLength : 0,
         inputModalities: caps.includes("vision") ? ["text", "image"] : ["text"],
-        outputModalities: caps.includes("embedding") ? ["embeddings"] : ["text"],
+        outputModalities: ["text"],
         supportedParameters: [],
         pricingLabel: defaultPricingLabel(provider),
         free: isFreePoolProvider(provider),
         local: false,
-        available: true,
+        available: !isModelMarkedUnavailable(provider, modelId),
         configuredKeyCount: keyCount,
         source: "openai-compatible",
       });
     }
 
-    const fallback = configuredModelsFallback(provider, accounts);
-    const seenIds = new Set(models.map((m) => m.modelId));
-    for (const item of fallback) if (!seenIds.has(item.modelId)) models.push(item);
-
+    clearUnavailableForProvider(provider);
+    const overlaid = applyUnavailableOverlay(models);
     const nowIso = new Date().toISOString();
     const result = {
-      models,
+      models: overlaid,
       status: {
         provider,
         status: "online" as const,
-        modelCount: models.length,
+        modelCount: overlaid.length,
         fetchedAt: nowIso,
+        lastRefreshedAt: nowIso,
+        stale: false,
+        source: "live" as const,
       },
     };
+    lastGoodProviderSnapshot.set(key, result);
     providerCatalogCache.set(key, { value: result, expiresAt: Date.now() + discoveryCacheTtlMs });
     return result;
-  } catch {
-    const fallback = configuredModelsFallback(provider, accounts);
-    return {
-      models: fallback,
-      status: {
-        provider,
-        status: "degraded" as const,
-        modelCount: fallback.length,
-        message: `${provider} live model list unavailable; showing configured models`,
-        fetchedAt: null,
-      },
-    };
+  } catch (error) {
+    return emptyOrStaleProviderResult(provider, key, errorSummary(error, `${provider} live model discovery failed`));
   }
 }
 
@@ -341,17 +383,13 @@ async function discoverCloudflareModels(accounts: ProviderAccount[], forceRefres
   const baseUrl = (cfAccounts[0]?.baseUrl || "").replace(/\/+$/, "");
   const apiKey = cfAccounts[0]?.apiKey || "";
   if (!baseUrl) {
-    const fallback = configuredModelsFallback("cloudflare", accounts);
-    return {
-      models: fallback,
-      status: { provider: "cloudflare" as const, status: "degraded" as const, modelCount: fallback.length, message: "Cloudflare account ID missing", fetchedAt: null },
-    };
+    return emptyOrStaleProviderResult("cloudflare", null, "Cloudflare account ID missing");
   }
 
   const key = cacheKey("cloudflare", baseUrl, apiKey);
   const cached = providerCatalogCache.get(key);
   if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
-    return cached.value;
+    return { ...cached.value, models: applyUnavailableOverlay(cached.value.models) };
   }
 
   const keyCount = uniqueKeyCount(accounts, "cloudflare");
@@ -373,11 +411,9 @@ async function discoverCloudflareModels(accounts: ProviderAccount[], forceRefres
           : "";
       if (!modelId || !DISCOVER_MODEL_ID_PATTERN.test(modelId)) continue;
       const taskName = typeof item?.task?.name === "string" ? item.task.name.toLowerCase() : "";
-      let caps: ModelCapability[];
-      if (taskName.includes("embedding")) caps = ["embedding"];
-      else if (taskName.includes("image")) caps = ["image-generation"];
-      else if (taskName && !taskName.includes("text generation")) caps = classifyByName(modelId);
-      else caps = classifyByName(modelId);
+      if (taskName && !taskName.includes("text generation")) continue;
+      const caps = classifyByName(modelId);
+      if (!caps.includes("chat")) continue;
 
       models.push({
         id: `cloudflare:${modelId}`,
@@ -390,46 +426,38 @@ async function discoverCloudflareModels(accounts: ProviderAccount[], forceRefres
         capabilities: caps,
         contextLength: 0,
         inputModalities: caps.includes("vision") ? ["text", "image"] : ["text"],
-        outputModalities: caps.includes("embedding") ? ["embeddings"] : caps.includes("image-generation") ? ["image"] : ["text"],
+        outputModalities: ["text"],
         supportedParameters: [],
         pricingLabel: "Free tier (10,000 neurons/day cap)",
         free: true,
         local: false,
-        available: true,
+        available: !isModelMarkedUnavailable("cloudflare", modelId),
         configuredKeyCount: keyCount,
         source: "openai-compatible",
       });
     }
 
-    const fallback = configuredModelsFallback("cloudflare", accounts);
-    const seenIds = new Set(models.map((m) => m.modelId));
-    for (const item of fallback) if (!seenIds.has(item.modelId)) models.push(item);
-
+    clearUnavailableForProvider("cloudflare");
+    const overlaid = applyUnavailableOverlay(models);
     const nowIso = new Date().toISOString();
     const result = {
-      models,
+      models: overlaid,
       status: {
         provider: "cloudflare" as const,
         status: "online" as const,
-        modelCount: models.length,
+        modelCount: overlaid.length,
         message: "Free tier: 10,000 neurons/day cap",
         fetchedAt: nowIso,
+        lastRefreshedAt: nowIso,
+        stale: false,
+        source: "live" as const,
       },
     };
+    lastGoodProviderSnapshot.set(key, result);
     providerCatalogCache.set(key, { value: result, expiresAt: Date.now() + discoveryCacheTtlMs });
     return result;
-  } catch {
-    const fallback = configuredModelsFallback("cloudflare", accounts);
-    return {
-      models: fallback,
-      status: {
-        provider: "cloudflare" as const,
-        status: "degraded" as const,
-        modelCount: fallback.length,
-        message: "Cloudflare live model search unavailable; showing configured models",
-        fetchedAt: null,
-      },
-    };
+  } catch (error) {
+    return emptyOrStaleProviderResult("cloudflare", key, errorSummary(error, "Cloudflare live model search failed"));
   }
 }
 
@@ -440,7 +468,7 @@ async function discoverAnthropicModels(accounts: ProviderAccount[], forceRefresh
   const key = cacheKey("anthropic", baseUrl, apiKey);
   const cached = providerCatalogCache.get(key);
   if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
-    return cached.value;
+    return { ...cached.value, models: applyUnavailableOverlay(cached.value.models) };
   }
 
   const keyCount = uniqueKeyCount(accounts, "anthropic");
@@ -459,6 +487,7 @@ async function discoverAnthropicModels(accounts: ProviderAccount[], forceRefresh
       const modelId = item.id.trim();
       if (!modelId || !DISCOVER_MODEL_ID_PATTERN.test(modelId)) continue;
       const caps = classifyByName(modelId);
+      if (!caps.includes("chat")) continue;
       models.push({
         id: `anthropic:${modelId}`,
         modelId,
@@ -467,7 +496,7 @@ async function discoverAnthropicModels(accounts: ProviderAccount[], forceRefresh
         description: "Anthropic model",
         provider: "anthropic",
         vendor: "anthropic",
-        capabilities: caps.length ? caps : ["chat", "coding", "vision"],
+        capabilities: caps,
         contextLength: 200_000,
         inputModalities: ["text", "image"],
         outputModalities: ["text"],
@@ -475,29 +504,32 @@ async function discoverAnthropicModels(accounts: ProviderAccount[], forceRefresh
         pricingLabel: "Estimated / Header-tracked",
         free: false,
         local: false,
-        available: true,
+        available: !isModelMarkedUnavailable("anthropic", modelId),
         configuredKeyCount: keyCount,
-        source: "configured",
+        source: "openai-compatible",
       });
     }
 
-    const fallback = configuredModelsFallback("anthropic", accounts);
-    const seenIds = new Set(models.map((m) => m.modelId));
-    for (const item of fallback) if (!seenIds.has(item.modelId)) models.push(item);
-
+    clearUnavailableForProvider("anthropic");
+    const overlaid = applyUnavailableOverlay(models);
     const nowIso = new Date().toISOString();
     const result = {
-      models,
-      status: { provider: "anthropic" as const, status: "online" as const, modelCount: models.length, fetchedAt: nowIso },
+      models: overlaid,
+      status: {
+        provider: "anthropic" as const,
+        status: "online" as const,
+        modelCount: overlaid.length,
+        fetchedAt: nowIso,
+        lastRefreshedAt: nowIso,
+        stale: false,
+        source: "live" as const,
+      },
     };
+    lastGoodProviderSnapshot.set(key, result);
     providerCatalogCache.set(key, { value: result, expiresAt: Date.now() + discoveryCacheTtlMs });
     return result;
-  } catch {
-    const fallback = configuredModelsFallback("anthropic", accounts);
-    return {
-      models: fallback,
-      status: { provider: "anthropic" as const, status: "degraded" as const, modelCount: fallback.length, fetchedAt: null },
-    };
+  } catch (error) {
+    return emptyOrStaleProviderResult("anthropic", key, errorSummary(error, "Anthropic live model discovery failed"));
   }
 }
 
@@ -569,21 +601,28 @@ export async function discoverOllamaStatus(baseUrlOverride?: string, signal?: Ab
       });
     }
 
+    clearUnavailableForProvider("ollama");
     const loadedModels = [...loadedSet];
     const nowIso = new Date().toISOString();
-    return {
+    const overlaid = applyUnavailableOverlay(models);
+    const onlineResult = {
       online: true,
-      models,
+      models: overlaid,
       loadedModels,
       status: {
-        provider: "ollama",
-        status: "online",
-        modelCount: models.length,
+        provider: "ollama" as const,
+        status: "online" as const,
+        modelCount: overlaid.length,
         loadedModels,
         message: loadedModels.length ? `${loadedModels.length} loaded in memory` : "Online",
         fetchedAt: nowIso,
+        lastRefreshedAt: nowIso,
+        stale: false,
+        source: "live" as const,
       },
     };
+    lastGoodOllamaSnapshot = onlineResult;
+    return onlineResult;
   } catch {
     return {
       online: false,
@@ -595,7 +634,10 @@ export async function discoverOllamaStatus(baseUrlOverride?: string, signal?: Ab
         modelCount: 0,
         loadedModels: [],
         message: "Ollama offline or unreachable (skipped gracefully)",
-        fetchedAt: null,
+        fetchedAt: lastGoodOllamaSnapshot?.status.fetchedAt ?? null,
+        lastRefreshedAt: lastGoodOllamaSnapshot?.status.lastRefreshedAt ?? null,
+        stale: true,
+        source: "live",
       },
     };
   }
@@ -640,7 +682,7 @@ export async function getUnifiedModelCatalog(
             pricingLabel: model.pricingLabel,
             free: model.free,
             local: false,
-            available: model.available,
+            available: model.available && !isModelMarkedUnavailable("openrouter", model.id),
             configuredKeyCount: keyCount,
             source: model.source === "openrouter" ? "openrouter" as const : "configured" as const,
           })),
@@ -650,6 +692,9 @@ export async function getUnifiedModelCatalog(
             modelCount: catalog.models.length,
             ...(catalog.error ? { message: catalog.error } : {}),
             fetchedAt: catalog.fetchedAt,
+            lastRefreshedAt: catalog.fetchedAt,
+            stale: catalog.stale,
+            source: "live" as const,
           },
         };
       }),
@@ -700,10 +745,108 @@ export async function getUnifiedModelCatalog(
     models: allModels,
     providers: providerStatuses,
     fetchedAt: latestFetchedAt,
-    stale: openRouterStale,
+    stale: openRouterStale || providerStatuses.some((entry) => entry.stale),
   };
 }
 
+export async function refreshProviderCatalog(provider: ProviderName, accounts: ProviderAccount[], signal?: AbortSignal): Promise<void> {
+  if (provider === "openrouter") {
+    const account = accounts.find((item) => item.provider === "openrouter");
+    if (account) await getOpenRouterModelCatalog(true, signal, account.apiKey);
+    return;
+  }
+  if (provider === "gemini") {
+    if (accounts.some((item) => item.provider === "gemini")) await discoverGeminiModels(accounts, true, signal);
+    return;
+  }
+  if (provider === "cloudflare") {
+    if (accounts.some((item) => item.provider === "cloudflare")) await discoverCloudflareModels(accounts, true, signal);
+    return;
+  }
+  if (provider === "anthropic") {
+    if (accounts.some((item) => item.provider === "anthropic")) await discoverAnthropicModels(accounts, true, signal);
+    return;
+  }
+  if (provider === "ollama") {
+    const account = accounts.find((item) => item.provider === "ollama");
+    await discoverOllamaStatus(account?.baseUrl, signal);
+    return;
+  }
+  if (accounts.some((item) => item.provider === provider)) {
+    await discoverOpenAiCompatibleModels(provider, accounts, true, signal);
+  }
+}
+
+export function triggerThrottledProviderRefresh(provider: ProviderName, accounts: ProviderAccount[]): boolean {
+  const now = Date.now();
+  const previous = lastThrottledRefreshAt.get(provider) ?? 0;
+  if (now - previous < THROTTLED_REFRESH_MIN_INTERVAL_MS) return false;
+  lastThrottledRefreshAt.set(provider, now);
+  void refreshProviderCatalog(provider, accounts).catch(() => {});
+  return true;
+}
+
+export function evictUnavailableModel(provider: ProviderName, modelId: string, accounts: ProviderAccount[]): { evicted: boolean; refreshTriggered: boolean } {
+  unavailableModels.set(unavailableKey(provider, modelId), Date.now() + MODEL_UNAVAILABLE_TTL_MS);
+  if (provider === "openrouter") {
+    markOpenRouterModelUnavailable(modelId);
+  } else {
+    for (const [key, entry] of providerCatalogCache.entries()) {
+      if (!key.startsWith(`${provider}:`)) continue;
+      const updatedModels = entry.value.models.map((item) => item.modelId === modelId ? { ...item, available: false } : item);
+      providerCatalogCache.set(key, {
+        ...entry,
+        value: { ...entry.value, models: updatedModels },
+      });
+    }
+  }
+  const refreshTriggered = triggerThrottledProviderRefresh(provider, accounts);
+  return { evicted: true, refreshTriggered };
+}
+
+export function invalidateProviderCatalogCache(provider?: ProviderName) {
+  if (!provider) {
+    providerCatalogCache.clear();
+    lastGoodProviderSnapshot.clear();
+    return;
+  }
+  for (const key of [...providerCatalogCache.keys()]) {
+    if (key.startsWith(`${provider}:`)) providerCatalogCache.delete(key);
+  }
+  for (const key of [...lastGoodProviderSnapshot.keys()]) {
+    if (key.startsWith(`${provider}:`)) lastGoodProviderSnapshot.delete(key);
+  }
+}
+
+export function startCatalogScheduler(getAccounts: () => ProviderAccount[], intervalMs = modelRefreshIntervalMs()) {
+  stopCatalogScheduler();
+  catalogStartupTimer = setTimeout(() => {
+    catalogStartupTimer = null;
+    void getUnifiedModelCatalog(getAccounts(), { forceRefresh: true }).catch(() => {});
+  }, 250);
+  catalogStartupTimer.unref();
+  catalogRefreshTimer = setInterval(() => {
+    void getUnifiedModelCatalog(getAccounts(), { forceRefresh: true }).catch(() => {});
+  }, Math.max(30_000, intervalMs));
+  catalogRefreshTimer.unref();
+}
+
+export function stopCatalogScheduler() {
+  if (catalogStartupTimer) {
+    clearTimeout(catalogStartupTimer);
+    catalogStartupTimer = null;
+  }
+  if (catalogRefreshTimer) {
+    clearInterval(catalogRefreshTimer);
+    catalogRefreshTimer = null;
+  }
+}
+
 export function resetUnifiedModelCatalogCacheForTests() {
+  stopCatalogScheduler();
   providerCatalogCache.clear();
+  lastGoodProviderSnapshot.clear();
+  lastGoodOllamaSnapshot = null;
+  unavailableModels.clear();
+  lastThrottledRefreshAt.clear();
 }

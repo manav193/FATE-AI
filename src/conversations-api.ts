@@ -1,6 +1,6 @@
 import { apiFetch } from "./auth-api";
 
-export interface StoredRoute { provider: string; accountId: string; model: string; failedAttempts: number; latencyMs?: number }
+export interface StoredRoute { provider: string; accountId: string; model: string; failedAttempts: number; latencyMs?: number; fallbackUsed?: boolean; fallbackReason?: string }
 export interface StoredMessage { id: string; role: "user" | "assistant"; text: string; createdAt: string; route?: StoredRoute; error?: boolean; streamState?: "streaming" | "complete" | "interrupted" | "cancelled"; recovery?: string;generationId?:string;usage?:{inputTokens?:number;outputTokens?:number;totalTokens?:number};finishReason?:string }
 export interface StoredConversation { id: string;workspaceId?:string; title: string;archived?:boolean; createdAt: string; updatedAt: string;lastMessageAt?:string|null; messages: StoredMessage[]; messageCount?: number; loaded?: boolean; lastModel?: string; lastProvider?: string;nextMessageCursor?:string|null }
 export interface ConversationPage { items: Array<Omit<StoredConversation, "messages"> & { messageCount: number }>; nextCursor: string | null }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getUnifiedModelCatalog, resetUnifiedModelCatalogCacheForTests } from "./model-catalog";
+import { evictUnavailableModel, getUnifiedModelCatalog, isModelMarkedUnavailable, resetUnifiedModelCatalogCacheForTests } from "./model-catalog";
 import { routingAccounts } from "./model-routing";
 import { resetOpenRouterModelCacheForTests } from "./openrouter-models";
 import type { ProviderAccount } from "./types";
@@ -123,6 +123,74 @@ test("gracefully skips offline local Ollama during unified discovery without cra
     const catalog = await getUnifiedModelCatalog(accounts, { forceRefresh: true, probeOllama: true });
     assert.equal(catalog.models.some((m) => m.provider === "groq"), true);
     assert.equal(catalog.providers.find((p) => p.provider === "ollama")?.status, "offline");
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetUnifiedModelCatalogCacheForTests();
+  }
+});
+
+test("enforces live-only catalogs with zero hardcoded fallbacks, stale retention, and 404 eviction", async () => {
+  const originalFetch = globalThis.fetch;
+  resetUnifiedModelCatalogCacheForTests();
+
+  const accounts: ProviderAccount[] = [
+    { id: "groq-1", provider: "groq", apiKey: "gsk-test-catalog-key", model: "", priority: 10, enabled: true },
+  ];
+
+  let mode: "fail" | "live" = "fail";
+  let modelFetchCount = 0;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("api.groq.com/openai/v1/models")) {
+      modelFetchCount += 1;
+      if (mode === "fail") {
+        return new Response("upstream error", { status: 500 });
+      }
+      return new Response(JSON.stringify({
+        data: [
+          { id: "llama-3.3-70b-versatile", owned_by: "Meta" },
+          { id: "whisper-large-v3", owned_by: "OpenAI" },
+          { id: "text-embedding-3-small", owned_by: "OpenAI" },
+        ],
+      }), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  try {
+    // 1. Failing cold discovery yields zero hardcoded models
+    const coldFail = await getUnifiedModelCatalog(accounts, { forceRefresh: true, probeOllama: false });
+    assert.equal(coldFail.models.length, 0);
+    assert.equal(coldFail.stale, true);
+    assert.equal(coldFail.providers[0]?.source, "live");
+    assert.equal(coldFail.providers[0]?.lastRefreshedAt, null);
+
+    // 2. Live discovery populates chat models only and records live metadata
+    mode = "live";
+    const live = await getUnifiedModelCatalog(accounts, { forceRefresh: true, probeOllama: false });
+    assert.deepEqual(live.models.map((m) => m.modelId), ["llama-3.3-70b-versatile"]);
+    assert.equal(live.stale, false);
+    assert.equal(live.providers[0]?.source, "live");
+    assert.ok(live.providers[0]?.lastRefreshedAt);
+
+    // 3. Subsequent transient failure retains last known-good snapshot as stale
+    mode = "fail";
+    const stale = await getUnifiedModelCatalog(accounts, { forceRefresh: true, probeOllama: false });
+    assert.deepEqual(stale.models.map((m) => m.modelId), ["llama-3.3-70b-versatile"]);
+    assert.equal(stale.stale, true);
+    assert.equal(stale.providers[0]?.lastRefreshedAt, live.providers[0]?.lastRefreshedAt);
+
+    // 4. 404 eviction marks model unavailable immediately and throttles repeat refreshes
+    const firstEvict = evictUnavailableModel("groq", "llama-3.3-70b-versatile", accounts);
+    assert.equal(firstEvict.evicted, true);
+    assert.equal(firstEvict.refreshTriggered, true);
+    assert.equal(isModelMarkedUnavailable("groq", "llama-3.3-70b-versatile"), true);
+
+    const secondEvict = evictUnavailableModel("groq", "llama-3.3-70b-versatile", accounts);
+    assert.equal(secondEvict.refreshTriggered, false);
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(modelFetchCount, 4);
   } finally {
     globalThis.fetch = originalFetch;
     resetUnifiedModelCatalogCacheForTests();

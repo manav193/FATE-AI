@@ -44,9 +44,29 @@ class ProviderHttpError extends Error {
     readonly retryable: boolean,
     readonly headers?: RateLimitHeadersSnapshot,
     readonly retryAfterMs?: number,
+    readonly modelUnavailable = false,
   ) {
     super(message);
   }
+}
+
+function extractUpstreamErrorMessage(body: unknown): string {
+  if (!body || typeof body !== "object") return "";
+  const record = body as Record<string, unknown>;
+  const err = record.error;
+  if (typeof err === "string") return err.slice(0, 300);
+  if (err && typeof err === "object" && typeof (err as Record<string, unknown>).message === "string") {
+    return ((err as Record<string, unknown>).message as string).slice(0, 300);
+  }
+  if (typeof record.message === "string") return record.message.slice(0, 300);
+  return "";
+}
+
+function isModelUnavailableError(status: number, body: unknown): boolean {
+  if (status === 404 || status === 410) return true;
+  if (status !== 400 && status !== 422) return false;
+  const text = extractUpstreamErrorMessage(body).toLowerCase();
+  return /(?:model(?:_not_found|\s+not\s+found|\s+is\s+not\s+found|\s+does\s+not\s+exist|\s+has\s+been\s+(?:deprecated|decommissioned|removed|retired))|does not exist or you do not have access|not_found_error|decommissioned|unknown model|invalid model)/.test(text);
 }
 
 async function jsonResponse(response: Response): Promise<unknown> {
@@ -60,18 +80,20 @@ async function jsonResponse(response: Response): Promise<unknown> {
 
 function assertOk(response: Response, body: unknown, capturedHeaders?: RateLimitHeadersSnapshot): void {
   if (response.ok) return;
-  void body;
+  const modelUnavailable = isModelUnavailableError(response.status, body);
   const message = response.status === 401 || response.status === 403 ? "Provider credentials were rejected"
     : response.status === 402 ? "Provider account credit is exhausted"
       : response.status === 429 ? "Provider rate limit reached"
-        : response.status >= 500 ? "Provider service is unavailable"
-          : `Provider request failed (HTTP ${response.status})`;
+        : modelUnavailable ? "Provider model is unavailable or deprecated"
+          : response.status >= 500 ? "Provider service is unavailable"
+            : `Provider request failed (HTTP ${response.status})`;
   throw new ProviderHttpError(
     message,
     response.status,
-    response.status === 408 || response.status === 409 || response.status === 429 || response.status >= 500,
+    modelUnavailable || response.status === 408 || response.status === 409 || response.status === 429 || response.status >= 500,
     capturedHeaders,
     capturedHeaders?.retryAfterMs,
+    modelUnavailable,
   );
 }
 
@@ -303,12 +325,13 @@ export async function executeProvider(account: ProviderAccount, request: ChatReq
   return { ...generated, provider: account.provider, accountId: account.id, model: account.model };
 }
 
-export function classifyProviderError(error: unknown): { retryable: boolean; status?: number; reason: string; retryAfterMs?: number; headers?: RateLimitHeadersSnapshot } {
+export function classifyProviderError(error: unknown): { retryable: boolean; status?: number; reason: string; modelUnavailable?: boolean; retryAfterMs?: number; headers?: RateLimitHeadersSnapshot } {
   if (error instanceof ProviderHttpError) {
     return {
       retryable: error.retryable,
       status: error.status,
       reason: error.message,
+      ...(error.modelUnavailable ? { modelUnavailable: true } : {}),
       ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
       ...(error.headers ? { headers: error.headers } : {}),
     };

@@ -504,7 +504,10 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .provider-status-strip{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
 .provider-pill{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border:1px solid var(--border);border-radius:999px;font-size:9px;color:var(--muted);background:var(--surface);text-transform:uppercase;letter-spacing:.04em}
 .provider-pill.online{border-color:rgba(59,218,165,.25);color:var(--text)}
+.provider-pill.degraded{border-color:rgba(240,173,97,.35);color:var(--amber)}
 .provider-pill.offline{opacity:.65}
+.limits-sync-strip{margin-top:12px}
+.fallback-badge{margin-left:6px;padding:2px 7px;border-radius:999px;border:1px solid rgba(240,173,97,.35);background:rgba(240,173,97,.1);color:var(--amber);font-size:9px;font-weight:500;letter-spacing:.02em;white-space:nowrap}
 .model-labels i.local-badge{color:var(--cyan);background:rgba(74,220,232,.1)}
 .model-labels i.loaded-badge{color:var(--green);background:rgba(59,218,165,.12)}
 .vault-form-extended{grid-template-columns:repeat(4,minmax(130px,1fr))}

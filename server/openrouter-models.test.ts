@@ -112,3 +112,42 @@ test("a selected discovered model is routed first while available configured fal
   assert.equal(accounts.some((account) => account.model === "manual/fallback-chat:free"), true);
   assert.equal(accounts.some((account) => account.model === "manual/removed-chat:free"), false);
 }));
+
+test("returns zero hardcoded models when discovery fails without manual env overrides", async () => isolatedEnvironment(async () => {
+  process.env.OPENROUTER_API_KEY = "test-openrouter-key";
+  globalThis.fetch = async () => new Response("unavailable", { status: 503 });
+
+  const catalog = await getOpenRouterModelCatalog(true);
+  assert.equal(catalog.models.length, 0);
+  assert.equal(catalog.stale, true);
+
+  const routes = await routingAccounts("chat", undefined, [
+    { id: "openrouter-1", provider: "openrouter", apiKey: "test-openrouter-key", model: "", priority: 20, enabled: true },
+  ]);
+  assert.equal(routes.length, 0);
+}));
+
+test("strictly verifies zero prompt, completion, request, and image pricing even for :free suffixes", async () => isolatedEnvironment(async () => {
+  process.env.OPENROUTER_API_KEY = "test-openrouter-key";
+  globalThis.fetch = async (input) => new Response(JSON.stringify({
+    data: String(input).includes("category=programming")
+      ? []
+      : [
+          { id: "vendor/true-free:free", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0", request: "0", image: "0" } },
+          { id: "vendor/hidden-req-fee:free", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0", request: "0.001" } },
+          { id: "vendor/hidden-img-fee:free", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0", image: "0.01" } },
+          { id: "vendor/missing-pricing:free", architecture: { input_modalities: ["text"], output_modalities: ["text"] } },
+        ],
+  }), { status: 200 });
+
+  const catalog = await getOpenRouterModelCatalog(true);
+  assert.equal(catalog.models.find((m) => m.id === "vendor/true-free:free")?.free, true);
+  assert.equal(catalog.models.find((m) => m.id === "vendor/hidden-req-fee:free")?.free, false);
+  assert.equal(catalog.models.find((m) => m.id === "vendor/hidden-img-fee:free")?.free, false);
+  assert.equal(catalog.models.find((m) => m.id === "vendor/missing-pricing:free")?.free, false);
+
+  const routes = await routingAccounts("chat", undefined, [
+    { id: "openrouter-1", provider: "openrouter", apiKey: "test-openrouter-key", model: "", priority: 20, enabled: true },
+  ]);
+  assert.deepEqual(routes.map((r) => r.model), ["vendor/true-free:free"]);
+}));
