@@ -70,7 +70,9 @@ export interface FailedAttempt {
   retryable: boolean;
   status?: number;
   reason: string;
+  errorDetail?: string;
   modelUnavailable?: boolean;
+  billingRequired?: boolean;
   retryAfterMs?: number;
   headers?: RateLimitHeadersSnapshot;
 }

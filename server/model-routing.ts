@@ -1,18 +1,19 @@
-import { defaultProviderBaseUrls, isProviderName, loadProviderAccounts } from "./config";
+import { defaultProviderBaseUrls, isProviderName, loadProviderAccounts, maskApiKey } from "./config";
 import { keyIdForAccount, LimitsTracker } from "./limits-tracker";
-import { discoveredModelAccountPrefix, getUnifiedModelCatalog, isModelMarkedUnavailable, type UnifiedCatalogModel } from "./model-catalog";
+import { discoveredModelAccountPrefix, getUnifiedModelCatalog, isModelMarkedNonFree, isModelMarkedUnavailable, type UnifiedCatalogModel } from "./model-catalog";
 import { getOpenRouterModelCatalog, openRouterModelAccountPrefix, validatedOpenRouterModel, type OpenRouterModelMetadata } from "./openrouter-models";
 import type { ProviderAccount, ProviderName } from "./types";
 
 export class UnsupportedModelError extends Error {}
 
 const SAFE_DISCOVERED_MODEL_ID = /^[A-Za-z0-9@][A-Za-z0-9._:/+-]{0,200}$/;
-const MAX_DYNAMIC_MODELS_PER_PROVIDER = 5;
+const MAX_DYNAMIC_MODELS_PER_PROVIDER = 3;
 
 function publicProvider(account: ProviderAccount, metadata?: Pick<OpenRouterModelMetadata, "capabilities" | "contextLength" | "pricingLabel" | "free" | "available">) {
   return {
     id: account.id,
     keyId: keyIdForAccount(account),
+    maskedKey: account.provider === "ollama" ? "local" : maskApiKey(account.apiKey),
     label: account.label ?? account.id,
     provider: account.provider,
     model: account.model,
@@ -27,19 +28,51 @@ function publicProvider(account: ProviderAccount, metadata?: Pick<OpenRouterMode
   };
 }
 
-function isCatalogModelEligible(model: UnifiedCatalogModel, capability: "chat" | "coding", requireFreeOpenRouter: boolean): boolean {
+function isCatalogModelEligible(model: UnifiedCatalogModel, capability: "chat" | "coding", requireFree = true): boolean {
   if (!model.available || isModelMarkedUnavailable(model.provider, model.modelId)) return false;
+  if (requireFree && (!model.free || isModelMarkedNonFree(model.provider, model.modelId))) return false;
   if (!model.capabilities.includes("chat")) return false;
   if (capability === "coding" && !model.outputModalities.every((item) => item === "text")) return false;
-  if (requireFreeOpenRouter && model.provider === "openrouter" && !model.free) return false;
   return true;
+}
+
+function extractModelVersionScore(modelId: string): number {
+  const withoutSizesOrDates = modelId
+    .toLowerCase()
+    .replace(/:\d+(?:\.\d+)?[bm]\b/g, "")
+    .replace(/-\d+(?:x\d+)?[bm]\b/g, "")
+    .replace(/-(?:20\d{2}|19\d{2})(?:-\d{2}){0,2}\b/g, "")
+    .replace(/-\d{2}-\d{2}\b/g, "")
+    .replace(/-\d{4}\b/g, "");
+  const decimalMatch = withoutSizesOrDates.match(/(?:^|[-_/:a-z])v?(\d{1,2})\.(\d{1,2})(?=$|[-_/:a-z])/);
+  if (decimalMatch) {
+    return Number(decimalMatch[1]) + Number(decimalMatch[2]) / 100;
+  }
+  const integerMatch = withoutSizesOrDates.match(/(?:^|[-_/:a-z])v?(\d{1,2})(?=$|[-_/:a-z])/);
+  if (integerMatch) {
+    const val = Number(integerMatch[1]);
+    if (val >= 1 && val <= 20) return val;
+  }
+  return 0;
+}
+
+function isPreviewOrExperimentalModel(modelId: string): boolean {
+  return /(?:^|[-_/])(?:preview|exp|experimental|alpha|canary)(?:$|[-_/0-9.])/i.test(modelId);
+}
+
+function isGeneralInstructModel(modelId: string): boolean {
+  return /\b(?:instruct|chat|versatile|flash|coder|pro|turbo|plus|it)\b/i.test(modelId);
 }
 
 function sortDynamicModels(models: UnifiedCatalogModel[], capability: "chat" | "coding"): UnifiedCatalogModel[] {
   return [...models].sort((left, right) =>
     Number(Boolean(right.loaded)) - Number(Boolean(left.loaded))
+    || extractModelVersionScore(right.modelId) - extractModelVersionScore(left.modelId)
+    || Number(isPreviewOrExperimentalModel(left.modelId)) - Number(isPreviewOrExperimentalModel(right.modelId))
     || (capability === "coding" ? Number(right.capabilities.includes("coding")) - Number(left.capabilities.includes("coding")) : 0)
+    || Number(isGeneralInstructModel(right.modelId)) - Number(isGeneralInstructModel(left.modelId))
     || Number(right.free) - Number(left.free)
+    || right.contextLength - left.contextLength
     || left.name.localeCompare(right.name),
   );
 }
@@ -70,18 +103,22 @@ export async function providerOptions(capability: "chat" | "coding", suppliedAcc
 
   const results: Array<ReturnType<typeof publicProvider>> = [];
   const seenIds = new Set<string>();
+  const seenTriples = new Set<string>();
   const pushUnique = (entry: ReturnType<typeof publicProvider>) => {
-    if (seenIds.has(entry.id)) return;
+    const triple = `${entry.provider}:${entry.keyId}:${entry.model}`;
+    if (seenIds.has(entry.id) || seenTriples.has(triple)) return;
     seenIds.add(entry.id);
+    seenTriples.add(triple);
     results.push(entry);
   };
 
   for (const account of accounts) {
     if (!account.model.trim()) continue;
-    if (isModelMarkedUnavailable(account.provider, account.model)) continue;
+    const keyId = keyIdForAccount(account);
+    if (isModelMarkedUnavailable(account.provider, account.model) || isModelMarkedNonFree(account.provider, account.model, keyId)) continue;
     if (account.provider === "openrouter") {
       const model = openRouterMeta.get(account.model);
-      const eligible = Boolean(model?.available && model.capabilities.includes("chat") && (capability === "chat" || model.outputModalities.every((item) => item === "text")));
+      const eligible = Boolean(model?.available && model?.free && model.capabilities.includes("chat") && (capability === "chat" || model.outputModalities.every((item) => item === "text")));
       if (eligible) pushUnique(publicProvider(account, model));
     } else {
       pushUnique(publicProvider(account));
@@ -97,7 +134,7 @@ export async function providerOptions(capability: "chat" | "coding", suppliedAcc
     }
     for (const [provider, rep] of dynamicByProvider.entries()) {
       const matching = sortDynamicModels(
-        unifiedCatalog.models.filter((item) => item.provider === provider && isCatalogModelEligible(item, capability, provider === "openrouter")),
+        unifiedCatalog.models.filter((item) => item.provider === provider && isCatalogModelEligible(item, capability, true)),
         capability,
       );
       for (const model of matching.slice(0, provider === "openrouter" ? 50 : 25)) {
@@ -177,10 +214,11 @@ export async function routingAccounts(
   let eligible: ProviderAccount[] = [];
   for (const account of accounts) {
     if (!account.model.trim()) continue;
-    if (isModelMarkedUnavailable(account.provider, account.model)) continue;
+    const keyId = keyIdForAccount(account);
+    if (isModelMarkedUnavailable(account.provider, account.model) || isModelMarkedNonFree(account.provider, account.model, keyId)) continue;
     if (account.provider === "openrouter") {
       const model = openRouterMetadata.get(account.model);
-      if (model?.available && model.capabilities.includes("chat") && (capability === "chat" || model.outputModalities.every((item) => item === "text"))) {
+      if (model?.available && model?.free && model.capabilities.includes("chat") && (capability === "chat" || model.outputModalities.every((item) => item === "text"))) {
         eligible.push(account);
       }
     } else {
@@ -199,15 +237,17 @@ export async function routingAccounts(
     for (const [provider, rawKeys] of dynamicKeysByProvider.entries()) {
       const keys = uniqueKeysByProvider(rawKeys, provider);
       const liveModels = sortDynamicModels(
-        unifiedCatalog.models.filter((item) => item.provider === provider && isCatalogModelEligible(item, capability, provider === "openrouter")),
+        unifiedCatalog.models.filter((item) => item.provider === provider && isCatalogModelEligible(item, capability, true)),
         capability,
       ).slice(0, MAX_DYNAMIC_MODELS_PER_PROVIDER);
       for (const [modelIndex, model] of liveModels.entries()) {
         for (const [keyIndex, keyAccount] of keys.entries()) {
+          const keyId = keyIdForAccount(keyAccount);
+          if (isModelMarkedNonFree(provider, model.modelId, keyId)) continue;
           eligible.push({
             ...keyAccount,
             id: modelIndex === 0 && keyIndex === 0 ? keyAccount.id : `${keyAccount.id}:${modelIndex + 1}:${keyIndex + 1}`,
-            keyId: keyIdForAccount(keyAccount),
+            keyId,
             model: model.modelId,
             priority: keyAccount.priority + modelIndex * 0.1 + keyIndex * 0.01,
           });
@@ -215,6 +255,18 @@ export async function routingAccounts(
       }
     }
   }
+
+  const dedupeRoutes = (routes: ProviderAccount[]): ProviderAccount[] => {
+    const seen = new Set<string>();
+    const out: ProviderAccount[] = [];
+    for (const route of routes) {
+      const key = `${route.provider}:${keyIdForAccount(route)}:${route.model}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(route);
+    }
+    return out;
+  };
 
   const preferredTargetsGemini = Boolean(
     preferredAccountId
@@ -249,7 +301,7 @@ export async function routingAccounts(
       priority: -100 + index,
     }));
     const fallbacks = eligible.filter((account) => account.model !== modelId);
-    return [...dynamicRoutes, ...fallbacks];
+    return dedupeRoutes([...dynamicRoutes, ...fallbacks]);
   }
 
   if (preferredAccountId?.startsWith(discoveredModelAccountPrefix)) {
@@ -290,8 +342,8 @@ export async function routingAccounts(
       priority: -100 + index,
     }));
     const fallbacks = eligible.filter((account) => !(account.provider === rawProvider && account.model === modelId));
-    return [...dynamicRoutes, ...fallbacks];
+    return dedupeRoutes([...dynamicRoutes, ...fallbacks]);
   }
 
-  return eligible;
+  return dedupeRoutes(eligible);
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { evictUnavailableModel, getUnifiedModelCatalog, isModelMarkedUnavailable, resetUnifiedModelCatalogCacheForTests } from "./model-catalog";
-import { routingAccounts } from "./model-routing";
+import { evictUnavailableModel, getUnifiedModelCatalog, isModelMarkedNonFree, isModelMarkedUnavailable, resetUnifiedModelCatalogCacheForTests } from "./model-catalog";
+import { providerOptions, routingAccounts } from "./model-routing";
 import { resetOpenRouterModelCacheForTests } from "./openrouter-models";
 import type { ProviderAccount } from "./types";
 
@@ -191,6 +191,186 @@ test("enforces live-only catalogs with zero hardcoded fallbacks, stale retention
 
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(modelFetchCount, 4);
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetUnifiedModelCatalogCacheForTests();
+  }
+});
+
+test("excludes specialized Gemini and Cloudflare non-chat models dynamically without hardcoding chat IDs", async () => {
+  const originalFetch = globalThis.fetch;
+  resetUnifiedModelCatalogCacheForTests();
+
+  const accounts: ProviderAccount[] = [
+    { id: "gem-1", provider: "gemini", apiKey: "AIza-test-filter", model: "", priority: 20, enabled: true },
+    { id: "cf-1", provider: "cloudflare", apiKey: "cf-test-filter", model: "", priority: 30, enabled: true, baseUrl: "https://api.cloudflare.com/client/v4/accounts/acct1/ai" },
+  ];
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("generativelanguage.googleapis.com/v1beta/models")) {
+      return new Response(JSON.stringify({
+        models: [
+          { name: "models/antigravity-preview-05-2026", supportedGenerationMethods: ["generateContent"] },
+          { name: "models/gemini-2.5-computer-use-preview-10-2025", description: "Computer use agent", supportedGenerationMethods: ["generateContent"] },
+          { name: "models/gemini-robotics-er", supportedGenerationMethods: ["generateContent"] },
+          { name: "models/gemini-exp-experimental", supportedGenerationMethods: ["generateContent"] },
+          { name: "models/gemini-general-flash", supportedGenerationMethods: ["generateContent"], inputTokenLimit: 1000000 },
+        ],
+      }), { status: 200 });
+    }
+    if (url.includes("api.cloudflare.com/client/v4/accounts/acct1/ai/models/search")) {
+      return new Response(JSON.stringify({
+        result: [
+          { name: "@cf/cloudflare/clairic", task: { name: "Text Generation" } },
+          { name: "@cf/cloudflare/clef-2", task: { name: "Text Generation" } },
+          { name: "@cf/deprecated/old-chat", task: { name: "Text Generation" }, properties: [{ property_id: "planned_deprecation", value: "2025-01-01" }] },
+          { name: "@cf/vendor/general-instruct", task: { name: "Text Generation" } },
+        ],
+      }), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  try {
+    const catalog = await getUnifiedModelCatalog(accounts, { forceRefresh: true, probeOllama: false });
+    const geminiModels = catalog.models.filter((m) => m.provider === "gemini").map((m) => m.modelId);
+    assert.deepEqual(geminiModels, ["gemini-exp-experimental", "gemini-general-flash"]);
+
+    const cfModels = catalog.models.filter((m) => m.provider === "cloudflare").map((m) => m.modelId);
+    assert.deepEqual(cfModels, ["@cf/vendor/general-instruct"]);
+
+    // Verify dynamic routing ranks standard instruct/flash ahead of experimental variants
+    const geminiRoutes = await routingAccounts("chat", undefined, [accounts[0]], undefined, { escalateToGemini: true });
+    assert.equal(geminiRoutes[0]?.model, "gemini-general-flash");
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetUnifiedModelCatalogCacheForTests();
+  }
+});
+
+test("enforces strict free-only discovery across paid, pricing-aware, free-tier, and Ollama providers and deduplicates failover chains", async () => {
+  const originalFetch = globalThis.fetch;
+  resetOpenRouterModelCacheForTests();
+  resetUnifiedModelCatalogCacheForTests();
+
+  const accounts: ProviderAccount[] = [
+    { id: "or-key-1", keyId: "env:openrouter:k1", label: "key-1", provider: "openrouter", apiKey: "sk-or-11111111", model: "", priority: 20, enabled: true },
+    { id: "or-key-1-dup", keyId: "env:openrouter:k1", label: "key-1", provider: "openrouter", apiKey: "sk-or-11111111", model: "", priority: 21, enabled: true },
+    { id: "or-key-2", keyId: "env:openrouter:k2", label: "key-2", provider: "openrouter", apiKey: "sk-or-22222222", model: "", priority: 22, enabled: true },
+    { id: "openai-1", keyId: "env:openai:default", label: "openai", provider: "openai", apiKey: "sk-openai-paid", model: "", priority: 30, enabled: true },
+    { id: "anthropic-1", keyId: "env:anthropic:default", label: "anthropic", provider: "anthropic", apiKey: "sk-ant-paid", model: "", priority: 35, enabled: true },
+    { id: "groq-1", keyId: "env:groq:default", label: "groq", provider: "groq", apiKey: "gsk-free-tier", model: "", priority: 10, enabled: true },
+    { id: "ollama-local", keyId: "local:ollama", label: "Local Ollama", provider: "ollama", apiKey: "ollama-local", model: "", priority: 5, enabled: true, baseUrl: "http://localhost:11434" },
+  ];
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("openrouter.ai/api/v1/models")) {
+      return new Response(JSON.stringify({
+        data: url.includes("category=programming") ? [] : [
+          { id: "vendor/free-chat:free", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0" } },
+          { id: "vendor/paid-chat", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0.0001", completion: "0.0002" } },
+        ],
+      }), { status: 200 });
+    }
+    if (url.includes("api.openai.com/v1/models")) {
+      return new Response(JSON.stringify({ data: [{ id: "gpt-4.1" }, { id: "gpt-4.1-mini" }] }), { status: 200 });
+    }
+    if (url.includes("api.anthropic.com/v1/models")) {
+      return new Response(JSON.stringify({ data: [{ id: "claude-sonnet-4-20250514" }] }), { status: 200 });
+    }
+    if (url.includes("api.groq.com/openai/v1/models")) {
+      return new Response(JSON.stringify({
+        data: [
+          { id: "groq-free-instruct" },
+          { id: "groq-enterprise-paid", tier: "enterprise_only" },
+        ],
+      }), { status: 200 });
+    }
+    if (url.includes("localhost:11434/api/tags")) {
+      return new Response(JSON.stringify({ models: [{ name: "local-coder:7b" }] }), { status: 200 });
+    }
+    if (url.includes("localhost:11434/api/ps")) {
+      return new Response(JSON.stringify({ models: [{ name: "local-coder:7b" }] }), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  try {
+    const catalog = await getUnifiedModelCatalog(accounts, { forceRefresh: true, probeOllama: true });
+    assert.equal(catalog.models.some((m) => m.modelId === "vendor/paid-chat"), false);
+    assert.equal(catalog.models.some((m) => m.provider === "openai"), false);
+    assert.equal(catalog.models.some((m) => m.provider === "anthropic"), false);
+    assert.equal(catalog.models.some((m) => m.modelId === "groq-enterprise-paid"), false);
+
+    assert.equal(catalog.models.find((m) => m.modelId === "vendor/free-chat:free")?.freeStatus, "free");
+    assert.equal(catalog.models.find((m) => m.modelId === "groq-free-instruct")?.freeStatus, "free_tier");
+    assert.equal(catalog.models.find((m) => m.modelId === "local-coder:7b")?.freeStatus, "local_free");
+
+    assert.equal(catalog.providers.find((p) => p.provider === "openrouter")?.excludedPaidCount, 1);
+    assert.equal(catalog.providers.find((p) => p.provider === "openai")?.excludedPaidCount, 2);
+    assert.equal(catalog.providers.find((p) => p.provider === "openai")?.freeStatus, "paid_excluded");
+    assert.equal(catalog.providers.find((p) => p.provider === "anthropic")?.excludedPaidCount, 1);
+
+    const routes = await routingAccounts("chat", undefined, accounts);
+    const triples = routes.map((r) => `${r.provider}:${r.keyId}:${r.model}`);
+    // Strictly deduplicated by (provider, keyId, model) even with overlapping duplicate env key
+    assert.equal(new Set(triples).size, triples.length);
+    assert.equal(routes.some((r) => r.provider === "openai" || r.provider === "anthropic"), false);
+    assert.equal(routes.some((r) => r.model === "vendor/paid-chat"), false);
+
+    const options = await providerOptions("chat", accounts);
+    const optionTriples = options.map((o) => `${o.provider}:${o.keyId}:${o.model}`);
+    assert.equal(new Set(optionTriples).size, optionTriples.length);
+    assert.equal(options.some((o) => o.model === "vendor/paid-chat" || o.provider === "openai"), false);
+    void isModelMarkedNonFree;
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetOpenRouterModelCacheForTests();
+    resetUnifiedModelCatalogCacheForTests();
+  }
+});
+
+test("ranks higher generic model versions first and keeps evicted 404 models excluded across refresh cycles", async () => {
+  const originalFetch = globalThis.fetch;
+  resetUnifiedModelCatalogCacheForTests();
+
+  const accounts: ProviderAccount[] = [
+    { id: "gem-1", keyId: "env:gemini:vsort", provider: "gemini", apiKey: "AIza-version-test", model: "", priority: 20, enabled: true },
+  ];
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("generativelanguage.googleapis.com/v1beta/models")) {
+      return new Response(JSON.stringify({
+        models: [
+          { name: "models/gemini-2.0-flash", supportedGenerationMethods: ["generateContent"] },
+          { name: "models/gemini-2.5-flash-preview", supportedGenerationMethods: ["generateContent"] },
+          { name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] },
+          { name: "models/gemini-3.5-flash-lite", supportedGenerationMethods: ["generateContent"] },
+          { name: "models/gemini-3.0-pro", supportedGenerationMethods: ["generateContent"] },
+        ],
+      }), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  try {
+    const initialRoutes = await routingAccounts("chat", undefined, accounts, undefined, { escalateToGemini: true });
+    assert.deepEqual(initialRoutes.map((r) => r.model), [
+      "gemini-3.5-flash-lite",
+      "gemini-3.0-pro",
+      "gemini-2.5-flash",
+    ]);
+
+    // Evict top model; even after a forced catalog refresh where upstream still returns it,
+    // it stays excluded for the remainder of the refresh cycle.
+    evictUnavailableModel("gemini", "gemini-3.5-flash-lite", accounts);
+    await getUnifiedModelCatalog(accounts, { forceRefresh: true, probeOllama: false });
+    const nextRoutes = await routingAccounts("chat", undefined, accounts, undefined, { escalateToGemini: true });
+    assert.equal(nextRoutes.some((r) => r.model === "gemini-3.5-flash-lite"), false);
+    assert.equal(nextRoutes[0]?.model, "gemini-3.0-pro");
   } finally {
     globalThis.fetch = originalFetch;
     resetUnifiedModelCatalogCacheForTests();

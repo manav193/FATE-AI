@@ -28,6 +28,8 @@ export const conversationMigrations:Migration[]=[
     CREATE INDEX IF NOT EXISTS route_attempts_generation_idx ON route_attempts(generation_id,position);
   `);}},
   {version:4,up(database){addColumn(database,"workspaces","owner_user_id","TEXT");addColumn(database,"workspaces","slug","TEXT");addColumn(database,"workspaces","status","TEXT NOT NULL DEFAULT 'active'");database.exec("UPDATE workspaces SET slug=COALESCE(slug,'workspace-'||substr(replace(id,'-',''),1,12));CREATE UNIQUE INDEX IF NOT EXISTS workspaces_slug_idx ON workspaces(slug) WHERE slug IS NOT NULL;");}},
+  {version:5,up(database){addColumn(database,"messages","fallback_used","INTEGER");addColumn(database,"messages","fallback_reason","TEXT");}},
+  {version:6,up(database){addColumn(database,"messages","fallback_used","INTEGER");addColumn(database,"messages","fallback_reason","TEXT");}},
 ];
 
 export function applyConversationMigrations(database:DatabaseSync){database.exec("CREATE TABLE IF NOT EXISTS conversation_schema_migrations(version INTEGER PRIMARY KEY,applied_at TEXT NOT NULL)");const applied=new Set((database.prepare("SELECT version FROM conversation_schema_migrations").all() as Array<{version:number}>).map((row)=>row.version));for(const migration of conversationMigrations){if(applied.has(migration.version))continue;database.exec("BEGIN IMMEDIATE");try{migration.up(database);database.prepare("INSERT INTO conversation_schema_migrations(version,applied_at) VALUES(?,?)").run(migration.version,new Date().toISOString());database.exec("COMMIT");}catch(error){database.exec("ROLLBACK");throw error;}}return conversationMigrations.map((migration)=>migration.version);}

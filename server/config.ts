@@ -340,6 +340,7 @@ export function loadProviderAccounts(): ProviderAccount[] {
 }
 
 export const providerTimeoutMs = Math.max(5_000, Number(process.env.PROVIDER_TIMEOUT_MS) || 45_000);
+export const compareTimeoutMs = Math.min(45_000, Math.max(5_000, Number(process.env.COMPARE_TIMEOUT_MS) || 20_000));
 export const ollamaDiscoveryTimeoutMs = Math.min(10_000, Math.max(500, Number(process.env.OLLAMA_TIMEOUT_MS) || 2_000));
 export function modelRefreshMinutes() {
   const parsed = Number(process.env.FATE_MODEL_REFRESH_MINUTES);

@@ -1,10 +1,30 @@
 import { randomUUID } from "node:crypto";
 import { executeProvider, executeProviderStream, classifyProviderError } from "./adapters";
-import { chatMaxOutputBytes, maskApiKey, providerTimeoutMs } from "./config";
+import { chatMaxOutputBytes, compareTimeoutMs, maskApiKey, providerTimeoutMs } from "./config";
 import { keyIdForAccount, LimitsTracker } from "./limits-tracker";
 import { recordProviderAttempt } from "./metrics";
-import { evictUnavailableModel } from "./model-catalog";
-import type { ChatRequest, FailedAttempt, ProviderAccount, ProviderResult } from "./types";
+import { evictUnavailableModel, markModelNonFree } from "./model-catalog";
+import type { ChatRequest, FailedAttempt, ProviderAccount, ProviderName, ProviderResult } from "./types";
+
+const MAX_CONSECUTIVE_4XX_PER_PROVIDER = 2;
+
+function isClientOrModelFailure(attempt: Pick<FailedAttempt, "status" | "modelUnavailable">): boolean {
+  return Boolean(attempt.modelUnavailable) || attempt.status === 400 || attempt.status === 404 || attempt.status === 410 || attempt.status === 422;
+}
+
+function nextEligibleRoute(
+  orderedAccounts: ProviderAccount[],
+  startIndex: number,
+  providerBadFailures: Map<ProviderName, number>,
+): ProviderAccount | null {
+  for (let idx = startIndex; idx < orderedAccounts.length; idx += 1) {
+    const candidate = orderedAccounts[idx];
+    if ((providerBadFailures.get(candidate.provider) ?? 0) < MAX_CONSECUTIVE_4XX_PER_PROVIDER) {
+      return candidate;
+    }
+  }
+  return null;
+}
 
 export class NoRouteError extends Error {
   constructor(readonly attempts: FailedAttempt[]) {
@@ -42,7 +62,8 @@ function safeMaskedKeyLabel(account: ProviderAccount): string {
   return masked ? `${base} (${masked})` : base;
 }
 
-export function failoverReasonCode(attempt: Pick<FailedAttempt, "status" | "reason" | "modelUnavailable">): string {
+export function failoverReasonCode(attempt: Pick<FailedAttempt, "status" | "reason" | "modelUnavailable" | "billingRequired">): string {
+  if (attempt.billingRequired) return "billing_required";
   if (attempt.modelUnavailable || attempt.status === 404 || attempt.status === 410) return "model_unavailable";
   if (attempt.status === 429) return "429";
   if (attempt.status === 408 || /timed out/i.test(attempt.reason)) return "timeout";
@@ -60,7 +81,7 @@ export function summarizeFallbackReason(attempts: FailedAttempt[]): string | und
   return `${first.provider} ${code}${extra}`.slice(0, 200);
 }
 
-function logRouterEvent(event: "router_attempt" | "router_failover" | "router_success", payload: Record<string, unknown>) {
+function logRouterEvent(event: "router_attempt" | "router_failover" | "router_success" | "router_abort" | "router_error" | "compare_attempt" | "compare_error", payload: Record<string, unknown>) {
   console.info(JSON.stringify({ level: "info", event, timestamp: new Date().toISOString(), ...payload }));
 }
 
@@ -90,6 +111,7 @@ export async function routeChat(
   options: RouterOptions = {},
 ): Promise<{ result: ProviderResult; attempts: FailedAttempt[]; fallbackUsed: boolean; fallbackReason?: string }> {
   const attempts: FailedAttempt[] = [];
+  const providerBadFailures = new Map<ProviderName, number>();
   const requestId = options.requestId || randomUUID();
   const orderedAccounts = tracker.selectRoutes(accounts, request.preferredAccountId, Date.now(), { escalateToGemini: request.escalateToGemini });
   if (!orderedAccounts.length && accounts.some((account) => account.enabled)) {
@@ -97,13 +119,16 @@ export async function routeChat(
   }
 
   for (const [index, account] of orderedAccounts.entries()) {
-    const isFallback = index > 0;
+    if ((providerBadFailures.get(account.provider) ?? 0) >= MAX_CONSECUTIVE_4XX_PER_PROVIDER) {
+      continue;
+    }
+    const isFallback = attempts.length > 0;
     logRouterEvent("router_attempt", {
       requestId,
       provider: account.provider,
       keyLabel: safeMaskedKeyLabel(account),
       model: account.model,
-      attemptIndex: index + 1,
+      attemptIndex: attempts.length + 1,
       isFallback,
     });
     const controller = new AbortController();
@@ -131,18 +156,31 @@ export async function routeChat(
       const classified = classifyProviderError(error);
       const attempt: FailedAttempt = { accountId: account.id, keyId: keyIdForAccount(account), provider: account.provider, ...classified };
       tracker.recordFailure(account, attempt, workspaceId);
+      if (isClientOrModelFailure(attempt)) {
+        providerBadFailures.set(account.provider, (providerBadFailures.get(account.provider) ?? 0) + 1);
+      }
+      if (attempt.billingRequired) {
+        markModelNonFree(
+          account.provider,
+          account.model,
+          accounts,
+          keyIdForAccount(account),
+          attempt.status === 402 || /paid (?:plan|tier|only|model)/i.test(attempt.errorDetail || ""),
+        );
+      }
       if (attempt.modelUnavailable) {
         if (options.onModelUnavailable) options.onModelUnavailable(account);
         else evictUnavailableModel(account.provider, account.model, accounts);
       }
       attempts.push(attempt);
-      const nextAccount = orderedAccounts[index + 1] ?? null;
+      const nextAccount = nextEligibleRoute(orderedAccounts, index + 1, providerBadFailures);
       logRouterEvent("router_failover", {
         requestId,
         fromProvider: account.provider,
         fromModel: account.model,
         reason: failoverReasonCode(attempt),
         statusCode: attempt.status ?? null,
+        errorDetail: attempt.errorDetail ?? attempt.reason,
         latencyMs,
         nextProvider: nextAccount?.provider ?? null,
         nextModel: nextAccount?.model ?? null,
@@ -152,6 +190,11 @@ export async function routeChat(
     }
   }
 
+  logRouterEvent("router_error", {
+    requestId,
+    attempts: attempts.length,
+    reason: summarizeFallbackReason(attempts) ?? "no_healthy_route",
+  });
   throw new NoRouteError(attempts);
 }
 
@@ -167,6 +210,7 @@ export async function routeChatStream(
   options: RouterOptions = {},
 ): Promise<{ result: ProviderResult; attempts: FailedAttempt[]; fallbackUsed: boolean; fallbackReason?: string }> {
   const attempts: FailedAttempt[] = [];
+  const providerBadFailures = new Map<ProviderName, number>();
   const requestId = options.requestId || randomUUID();
   const orderedAccounts = tracker.selectRoutes(accounts, request.preferredAccountId, Date.now(), { escalateToGemini: request.escalateToGemini });
   if (!orderedAccounts.length && accounts.some((account) => account.enabled)) {
@@ -174,16 +218,20 @@ export async function routeChatStream(
   }
   for (const [index, account] of orderedAccounts.entries()) {
     if (clientSignal.aborted) throw new StreamCancelledError();
-    const isFallback = index > 0;
+    if ((providerBadFailures.get(account.provider) ?? 0) >= MAX_CONSECUTIVE_4XX_PER_PROVIDER) {
+      continue;
+    }
+    const isFallback = attempts.length > 0;
+    const attemptNumber = attempts.length + 1;
     logRouterEvent("router_attempt", {
       requestId,
       provider: account.provider,
       keyLabel: safeMaskedKeyLabel(account),
       model: account.model,
-      attemptIndex: index + 1,
+      attemptIndex: attemptNumber,
       isFallback,
     });
-    await callbacks.onAttempt?.(account, index + 1);
+    await callbacks.onAttempt?.(account, attemptNumber);
     const controller = new AbortController();
     let timedOut = false;
     const onClientAbort = () => controller.abort();
@@ -213,33 +261,74 @@ export async function routeChatStream(
     } catch (error) {
       const latencyMs = Date.now() - startedAt;
       recordProviderAttempt(account.provider, false, latencyMs);
-      if (clientSignal.aborted) throw new StreamCancelledError();
+      if (clientSignal.aborted) {
+        logRouterEvent("router_abort", {
+          requestId,
+          provider: account.provider,
+          model: account.model,
+          attemptIndex: attemptNumber,
+          latencyMs,
+          reason: "client_aborted",
+        });
+        throw new StreamCancelledError();
+      }
       const classified = timedOut ? { retryable: true, reason: "Provider stream timed out" } : classifyProviderError(error);
       const attempt: FailedAttempt = { accountId: account.id, keyId: keyIdForAccount(account), provider: account.provider, ...classified };
       tracker.recordFailure(account, attempt, workspaceId);
+      if (isClientOrModelFailure(attempt)) {
+        providerBadFailures.set(account.provider, (providerBadFailures.get(account.provider) ?? 0) + 1);
+      }
+      if (attempt.billingRequired) {
+        markModelNonFree(
+          account.provider,
+          account.model,
+          accounts,
+          keyIdForAccount(account),
+          attempt.status === 402 || /paid (?:plan|tier|only|model)/i.test(attempt.errorDetail || ""),
+        );
+      }
       if (attempt.modelUnavailable) {
         if (options.onModelUnavailable) options.onModelUnavailable(account);
         else evictUnavailableModel(account.provider, account.model, accounts);
       }
       attempts.push(attempt);
-      const nextAccount = orderedAccounts[index + 1] ?? null;
+      if (partialText) {
+        logRouterEvent("router_error", {
+          requestId,
+          provider: account.provider,
+          model: account.model,
+          attemptIndex: attemptNumber,
+          latencyMs,
+          reason: failoverReasonCode(attempt),
+          statusCode: attempt.status ?? null,
+          errorDetail: attempt.errorDetail ?? attempt.reason,
+          partial: true,
+        });
+        throw new StreamInterruptedError(attempt, attempts, partialText);
+      }
+      const nextAccount = nextEligibleRoute(orderedAccounts, index + 1, providerBadFailures);
       logRouterEvent("router_failover", {
         requestId,
         fromProvider: account.provider,
         fromModel: account.model,
         reason: failoverReasonCode(attempt),
         statusCode: attempt.status ?? null,
+        errorDetail: attempt.errorDetail ?? attempt.reason,
         latencyMs,
         nextProvider: nextAccount?.provider ?? null,
         nextModel: nextAccount?.model ?? null,
       });
-      if (partialText) throw new StreamInterruptedError(attempt, attempts, partialText);
       await callbacks.onFailover?.(attempt);
     } finally {
       clearTimeout(timer);
       clientSignal.removeEventListener("abort", onClientAbort);
     }
   }
+  logRouterEvent("router_error", {
+    requestId,
+    attempts: attempts.length,
+    reason: summarizeFallbackReason(attempts) ?? "no_healthy_route",
+  });
   throw new NoRouteError(attempts);
 }
 
@@ -248,12 +337,22 @@ export async function compareChat(
   request: ChatRequest,
   tracker: LimitsTracker = new LimitsTracker(),
   workspaceId?: string,
+  options: RouterOptions & { timeoutMs?: number } = {},
 ) {
+  const requestId = options.requestId || randomUUID();
+  const timeoutMs = options.timeoutMs ?? compareTimeoutMs;
   const orderedAccounts = tracker.selectRoutes(accounts, request.preferredAccountId, Date.now(), { escalateToGemini: request.escalateToGemini });
   const selected = orderedAccounts.slice(0, 3);
   return Promise.all(selected.map(async (account) => {
+    logRouterEvent("compare_attempt", {
+      requestId,
+      provider: account.provider,
+      keyLabel: safeMaskedKeyLabel(account),
+      model: account.model,
+    });
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), providerTimeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
     const startedAt = Date.now();
     try {
       const result = await executeProvider(account, request, controller.signal);
@@ -264,9 +363,34 @@ export async function compareChat(
     } catch (error) {
       const latencyMs = Date.now() - startedAt;
       recordProviderAttempt(account.provider, false, latencyMs);
-      const classified = classifyProviderError(error);
+      const classified = timedOut
+        ? { retryable: true, reason: `Provider compare timed out after ${Math.round(timeoutMs / 1000)}s`, errorDetail: "Compare request exceeded timeout" }
+        : classifyProviderError(error);
       const attempt: FailedAttempt = { accountId: account.id, keyId: keyIdForAccount(account), provider: account.provider, ...classified };
       tracker.recordFailure(account, attempt, workspaceId);
+      if (attempt.billingRequired) {
+        markModelNonFree(
+          account.provider,
+          account.model,
+          accounts,
+          keyIdForAccount(account),
+          attempt.status === 402 || /paid (?:plan|tier|only|model)/i.test(attempt.errorDetail || ""),
+        );
+      }
+      if (attempt.modelUnavailable) {
+        if (options.onModelUnavailable) options.onModelUnavailable(account);
+        else evictUnavailableModel(account.provider, account.model, accounts);
+      }
+      logRouterEvent("compare_error", {
+        requestId,
+        provider: account.provider,
+        keyLabel: safeMaskedKeyLabel(account),
+        model: account.model,
+        reason: failoverReasonCode(attempt),
+        statusCode: attempt.status ?? null,
+        errorDetail: attempt.errorDetail ?? attempt.reason,
+        latencyMs,
+      });
       return {
         ok: false as const,
         provider: account.provider,

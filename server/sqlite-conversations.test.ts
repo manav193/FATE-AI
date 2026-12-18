@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { conversationMigrations } from "./conversation-migrations";
 import { SqliteConversationRepository } from "./sqlite-conversations";
 
 test("SQLite repository persists messages and complete route metadata without secret fields", async () => {
@@ -49,7 +54,62 @@ test("SQLite import generates new stable server IDs", async () => {
   } finally { repository.close(); }
 });
 
-test("versioned migrations create the complete durable schema",async()=>{const repository=new SqliteConversationRepository(":memory:");try{assert.deepEqual(repository.migrationVersions(),[1,2,3,4]);assert.equal(repository.ready(),true);const tables=(repository.database.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{name:string}>).map((row)=>row.name);for(const table of ["workspaces","conversations","messages","generations","route_attempts","conversation_imports","conversation_schema_migrations"])assert.equal(tables.includes(table),true,table);}finally{repository.close();}});
+test("versioned migrations create the complete durable schema",async()=>{const repository=new SqliteConversationRepository(":memory:");try{assert.deepEqual(repository.migrationVersions(),[1,2,3,4,5,6]);assert.equal(repository.ready(),true);const tables=(repository.database.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{name:string}>).map((row)=>row.name);for(const table of ["workspaces","conversations","messages","generations","route_attempts","conversation_imports","conversation_schema_migrations"])assert.equal(tables.includes(table),true,table);}finally{repository.close();}});
+
+test("migrates legacy DB with version 5 missing fallback_used and persists stream/messages cleanly", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "fate-conv-mig-"));
+  const dbPath = path.join(dir, "legacy.sqlite");
+  const legacyDb = new DatabaseSync(dbPath);
+  try {
+    legacyDb.exec("CREATE TABLE IF NOT EXISTS conversation_schema_migrations(version INTEGER PRIMARY KEY,applied_at TEXT NOT NULL)");
+    for (const m of conversationMigrations.filter((item) => item.version <= 4)) {
+      m.up(legacyDb);
+      legacyDb.prepare("INSERT INTO conversation_schema_migrations(version,applied_at) VALUES(?,?)").run(m.version, new Date().toISOString());
+    }
+    // Simulate a prior v5 schema where only fallback_reason was added without fallback_used
+    legacyDb.exec("ALTER TABLE messages ADD COLUMN fallback_reason TEXT");
+    legacyDb.prepare("INSERT INTO conversation_schema_migrations(version,applied_at) VALUES(5,?)").run(new Date().toISOString());
+  } finally {
+    legacyDb.close();
+  }
+
+  const repository = new SqliteConversationRepository(dbPath);
+  try {
+    assert.equal(repository.ready(), true);
+    const workspace = await repository.ensureWorkspace("user-mig");
+    const conversation = await repository.create(workspace.id, "Legacy upgrade");
+    const generationId = crypto.randomUUID();
+    const userMessageId = crypto.randomUUID();
+    const assistantMessageId = crypto.randomUUID();
+
+    await repository.beginGeneration(workspace.id, {
+      id: generationId,
+      conversationId: conversation.id,
+      userMessage: { id: userMessageId, content: "hi", createdAt: new Date().toISOString() },
+      assistantMessageId,
+      routingMode: "automatic",
+    });
+    await repository.finalizeGeneration(workspace.id, generationId, {
+      status: "complete",
+      text: "recovered reply",
+      provider: "ollama",
+      accountId: "ollama-local",
+      model: "qwen2.5-coder:7b",
+      latencyMs: 120,
+      failedAttempts: 1,
+      fallbackUsed: true,
+      fallbackReason: "groq 429",
+      completedAt: new Date().toISOString(),
+    });
+
+    const loaded = await repository.load(workspace.id, conversation.id);
+    assert.equal(loaded?.messages[1].route?.fallbackUsed, true);
+    assert.equal(loaded?.messages[1].route?.fallbackReason, "groq 429");
+  } finally {
+    repository.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 2, retryDelay: 20 }).catch(() => undefined);
+  }
+});
 
 test("workspace isolation and ordered message pagination are enforced by the repository",async()=>{const repository=new SqliteConversationRepository(":memory:");try{const alice=await repository.ensureWorkspace("alice"),bob=await repository.ensureWorkspace("bob"),conversation=await repository.create(alice.id,"Many messages"),createdAt=new Date().toISOString();await repository.replaceMessages(alice.id,conversation.id,Array.from({length:120},(_,index)=>({id:crypto.randomUUID(),role:index%2?"assistant" as const:"user" as const,text:`message-${String(index).padStart(3,"0")}`,createdAt:new Date(Date.parse(createdAt)+index).toISOString(),streamState:"complete" as const})));assert.equal(await repository.load(bob.id,conversation.id),null);const newest=await repository.load(alice.id,conversation.id,{limit:50});assert.equal(newest?.messages[0].text,"message-070");assert.equal(newest?.messages.at(-1)?.text,"message-119");assert.ok(newest?.nextMessageCursor);const older=await repository.load(alice.id,conversation.id,{limit:50,cursor:newest!.nextMessageCursor!});assert.equal(older?.messages[0].text,"message-020");assert.equal(older?.messages.at(-1)?.text,"message-069");}finally{repository.close();}});
 

@@ -16,7 +16,7 @@ export interface ConversationPage { items:ConversationSummary[];nextCursor:strin
 export interface ConversationListOptions { limit:number;cursor?:string;search?:string;archived?:boolean|"all" }
 export interface MessagePageOptions { limit:number;cursor?:string }
 export interface BeginGenerationInput { id:string;conversationId:string;userMessage:{id:string;content:string;createdAt:string};assistantMessageId:string;routingMode:"automatic"|"manual";preferredAccountId?:string }
-export interface FinalizeGenerationInput { status:Exclude<GenerationStatus,"streaming">;text:string;provider?:string;accountId?:string;model?:string;finishReason?:string;latencyMs?:number;inputTokens?:number;outputTokens?:number;reasoningTokens?:number;failedAttempts:number;fallbackReason?:string;completedAt:string }
+export interface FinalizeGenerationInput { status:Exclude<GenerationStatus,"streaming">;text:string;provider?:string;accountId?:string;model?:string;finishReason?:string;latencyMs?:number;inputTokens?:number;outputTokens?:number;reasoningTokens?:number;failedAttempts:number;fallbackUsed?:boolean;fallbackReason?:string;completedAt:string }
 export interface RouteAttemptInput { provider:string;accountId:string;model:string;position:number;status:RouteAttemptStatus;errorCategory?:string;httpStatus?:number;latencyMs?:number;startedAt:string;completedAt?:string }
 export interface ImportResult { conversations:ConversationRecord[];duplicate:boolean }
 

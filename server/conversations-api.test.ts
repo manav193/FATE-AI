@@ -80,3 +80,80 @@ test("conversation API returns an honest database error", async () => {
     assert.deepEqual(await response.json(), { error: "Conversation database unavailable" });
   });
 });
+
+test("PUT /api/conversations/:id/messages persists updatedAt and fallback metadata cleanly", async () => {
+  await withApi(new SqliteConversationRepository(":memory:"), async (baseUrl) => {
+    const created = await (await fetch(`${baseUrl}/api/conversations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "Fallback persistence" }),
+    })).json() as { conversation: { id: string } };
+
+    const msg1Id = crypto.randomUUID();
+    const msg2Id = crypto.randomUUID();
+    const t0 = new Date().toISOString();
+    const firstSave = await fetch(`${baseUrl}/api/conversations/${created.conversation.id}/messages`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        messages: [
+          { id: msg1Id, role: "user", text: "hi", createdAt: t0 },
+          {
+            id: msg2Id,
+            role: "assistant",
+            text: "hello from fallback",
+            createdAt: t0,
+            streamState: "complete",
+            route: {
+              provider: "ollama",
+              accountId: "ollama-local",
+              model: "qwen2.5-coder:7b",
+              failedAttempts: 2,
+              fallbackUsed: true,
+              fallbackReason: "cloudflare model_unavailable (+1 more)",
+              latencyMs: 320,
+            },
+          },
+        ],
+      }),
+    });
+    assert.equal(firstSave.status, 200);
+    const saved = await firstSave.json() as {
+      conversation: { messages: Array<{ id: string; updatedAt?: string; route?: { fallbackUsed?: boolean; fallbackReason?: string } }> };
+    };
+    assert.equal(saved.conversation.messages[1].route?.fallbackUsed, true);
+    assert.equal(saved.conversation.messages[1].route?.fallbackReason, "cloudflare model_unavailable (+1 more)");
+    assert.ok(saved.conversation.messages[1].updatedAt);
+
+    // Re-saving reloaded messages (including updatedAt and null fallbackReason) must still return 200
+    const resaved = await fetch(`${baseUrl}/api/conversations/${created.conversation.id}/messages`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        messages: saved.conversation.messages.map((m) => ({
+          ...m,
+          ...(m.route ? { route: { ...m.route, fallbackReason: m.route.fallbackReason ?? null } } : {}),
+        })),
+      }),
+    });
+    assert.equal(resaved.status, 200);
+
+    // Unexpected unknown route fields remain strictly rejected
+    const badRoute = await fetch(`${baseUrl}/api/conversations/${created.conversation.id}/messages`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        messages: [
+          {
+            id: crypto.randomUUID(),
+            role: "assistant",
+            text: "bad",
+            createdAt: t0,
+            route: { provider: "groq", accountId: "a", model: "m", failedAttempts: 0, apiKey: "leak" },
+          },
+        ],
+      }),
+    });
+    assert.equal(badRoute.status, 400);
+  });
+});

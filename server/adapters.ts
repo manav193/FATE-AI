@@ -45,20 +45,42 @@ class ProviderHttpError extends Error {
     readonly headers?: RateLimitHeadersSnapshot,
     readonly retryAfterMs?: number,
     readonly modelUnavailable = false,
+    readonly errorDetail?: string,
+    readonly billingRequired = false,
   ) {
     super(message);
   }
+}
+
+export function sanitizeErrorDetail(raw: string): string {
+  const cleaned = raw
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(/(?:x-goog-api-key|x-api-key|api[_-]?key|token|secret|authorization)\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{6,}["']?/gi, "[redacted]")
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{6,}|AIza[A-Za-z0-9_-]{6,}|gsk_[A-Za-z0-9_-]{6,}|nvapi-[A-Za-z0-9_-]{6,})/g, "[redacted]")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.slice(0, 200);
 }
 
 function extractUpstreamErrorMessage(body: unknown): string {
   if (!body || typeof body !== "object") return "";
   const record = body as Record<string, unknown>;
   const err = record.error;
-  if (typeof err === "string") return err.slice(0, 300);
+  if (typeof err === "string") return sanitizeErrorDetail(err);
   if (err && typeof err === "object" && typeof (err as Record<string, unknown>).message === "string") {
-    return ((err as Record<string, unknown>).message as string).slice(0, 300);
+    return sanitizeErrorDetail((err as Record<string, unknown>).message as string);
   }
-  if (typeof record.message === "string") return record.message.slice(0, 300);
+  if (Array.isArray(record.errors) && record.errors.length > 0) {
+    const first = record.errors[0];
+    if (first && typeof first === "object") {
+      const cf = first as { message?: unknown; code?: unknown };
+      if (typeof cf.message === "string" && cf.message.trim()) {
+        return sanitizeErrorDetail(cf.code !== undefined ? `[${String(cf.code)}] ${cf.message}` : cf.message);
+      }
+    }
+  }
+  if (typeof record.message === "string") return sanitizeErrorDetail(record.message);
+  if (typeof record.detail === "string") return sanitizeErrorDetail(record.detail);
   return "";
 }
 
@@ -67,6 +89,14 @@ function isModelUnavailableError(status: number, body: unknown): boolean {
   if (status !== 400 && status !== 422) return false;
   const text = extractUpstreamErrorMessage(body).toLowerCase();
   return /(?:model(?:_not_found|\s+not\s+found|\s+is\s+not\s+found|\s+does\s+not\s+exist|\s+has\s+been\s+(?:deprecated|decommissioned|removed|retired))|does not exist or you do not have access|not_found_error|decommissioned|unknown model|invalid model)/.test(text);
+}
+
+function isBillingOrNonFreeError(status: number, body: unknown, headers?: RateLimitHeadersSnapshot): boolean {
+  if (status === 402) return true;
+  if (status === 429 && (headers?.limitRequests === 0 || headers?.limitTokens === 0)) return true;
+  if (status !== 400 && status !== 403 && status !== 429) return false;
+  const text = extractUpstreamErrorMessage(body).toLowerCase();
+  return /(?:insufficient.*(?:credit|balance|quota|funds)|billing|payment required|paid (?:plan|tier|only|model)|requires? (?:upgrade|credits|billing|paid)|free tier (?:not available|exhausted|disabled|exceeded)|limit:\s*0|quota.*(?:limit.*0|billing))/.test(text);
 }
 
 async function jsonResponse(response: Response): Promise<unknown> {
@@ -80,9 +110,11 @@ async function jsonResponse(response: Response): Promise<unknown> {
 
 function assertOk(response: Response, body: unknown, capturedHeaders?: RateLimitHeadersSnapshot): void {
   if (response.ok) return;
-  const modelUnavailable = isModelUnavailableError(response.status, body);
-  const message = response.status === 401 || response.status === 403 ? "Provider credentials were rejected"
-    : response.status === 402 ? "Provider account credit is exhausted"
+  const errorDetail = extractUpstreamErrorMessage(body) || undefined;
+  const billingRequired = isBillingOrNonFreeError(response.status, body, capturedHeaders);
+  const modelUnavailable = !billingRequired && isModelUnavailableError(response.status, body);
+  const message = billingRequired ? "Provider model requires paid billing or credits"
+    : response.status === 401 || response.status === 403 ? "Provider credentials were rejected"
       : response.status === 429 ? "Provider rate limit reached"
         : modelUnavailable ? "Provider model is unavailable or deprecated"
           : response.status >= 500 ? "Provider service is unavailable"
@@ -90,10 +122,12 @@ function assertOk(response: Response, body: unknown, capturedHeaders?: RateLimit
   throw new ProviderHttpError(
     message,
     response.status,
-    modelUnavailable || response.status === 408 || response.status === 409 || response.status === 429 || response.status >= 500,
+    billingRequired || modelUnavailable || response.status === 408 || response.status === 409 || response.status === 429 || response.status >= 500,
     capturedHeaders,
     capturedHeaders?.retryAfterMs,
     modelUnavailable,
+    errorDetail,
+    billingRequired,
   );
 }
 
@@ -114,22 +148,36 @@ async function openAi(account: ProviderAccount, request: ChatRequest, signal: Ab
   return { text, ...(usage ? { usage: { inputTokens: tokenCount(usage.prompt_tokens), outputTokens: tokenCount(usage.completion_tokens), totalTokens: tokenCount(usage.total_tokens) } } : {}),...(finished?{finishReason:finished}:{}), ...(capturedHeaders ? { headers: capturedHeaders } : {}) };
 }
 
-async function gemini(account: ProviderAccount, request: ChatRequest, signal: AbortSignal): Promise<Generated> {
+function geminiPayload(modelId: string, request: ChatRequest) {
+  const normalizedModel = modelId.replace(/^models\//, "").trim();
   const system = request.messages.filter((message) => message.role === "system").map((message) => message.content).join("\n");
-  const contents = request.messages.filter((message) => message.role !== "system").map((message) => ({
+  const rawContents = request.messages.filter((message) => message.role !== "system").map((message) => ({
     role: message.role === "assistant" ? "model" : "user",
     parts: [{ text: message.content }],
   }));
-  const url = (account.baseUrl || "https://generativelanguage.googleapis.com") + "/v1beta/models/" + encodeURIComponent(account.model) + ":generateContent";
+  const supportsSystemInstruction = !/^gemma/i.test(normalizedModel);
+  const contents = !supportsSystemInstruction && system && rawContents.length
+    ? [{ ...rawContents[0], parts: [{ text: `${system}\n\n${rawContents[0].parts[0].text}` }] }, ...rawContents.slice(1)]
+    : rawContents;
+  return {
+    normalizedModel,
+    body: {
+      contents,
+      ...(supportsSystemInstruction && system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
+      generationConfig: { temperature: request.temperature ?? 0.7 },
+    },
+  };
+}
+
+async function gemini(account: ProviderAccount, request: ChatRequest, signal: AbortSignal): Promise<Generated> {
+  const { normalizedModel, body: payload } = geminiPayload(account.model, request);
+  const baseUrl = (account.baseUrl || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
+  const url = `${baseUrl}/v1beta/models/${encodeURIComponent(normalizedModel)}:generateContent`;
   const response = await fetch(url, {
     method: "POST",
     signal,
     headers: { "content-type": "application/json", "x-goog-api-key": account.apiKey },
-    body: JSON.stringify({
-      contents,
-      ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
-      generationConfig: { temperature: request.temperature ?? 0.7 },
-    }),
+    body: JSON.stringify(payload),
   });
   const capturedHeaders = extractRateLimitHeaders(response.headers);
   const body = await jsonResponse(response);
@@ -241,10 +289,10 @@ async function streamOpenAi(account: ProviderAccount, request: ChatRequest, sign
 }
 
 async function streamGemini(account: ProviderAccount, request: ChatRequest, signal: AbortSignal, callbacks: ProviderStreamCallbacks): Promise<Generated> {
-  const system = request.messages.filter((message) => message.role === "system").map((message) => message.content).join("\n");
-  const contents = request.messages.filter((message) => message.role !== "system").map((message) => ({ role: message.role === "assistant" ? "model" : "user", parts: [{ text: message.content }] }));
-  const url = (account.baseUrl || "https://generativelanguage.googleapis.com") + "/v1beta/models/" + encodeURIComponent(account.model) + ":streamGenerateContent?alt=sse";
-  const response = await fetch(url, { method: "POST", signal, headers: { "content-type": "application/json", "x-goog-api-key": account.apiKey }, body: JSON.stringify({ contents, ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}), generationConfig: { temperature: request.temperature ?? 0.7 } }) });
+  const { normalizedModel, body: payload } = geminiPayload(account.model, request);
+  const baseUrl = (account.baseUrl || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
+  const url = `${baseUrl}/v1beta/models/${encodeURIComponent(normalizedModel)}:streamGenerateContent?alt=sse`;
+  const response = await fetch(url, { method: "POST", signal, headers: { "content-type": "application/json", "x-goog-api-key": account.apiKey }, body: JSON.stringify(payload) });
   const capturedHeaders = extractRateLimitHeaders(response.headers);
   await assertStreamingOk(response, capturedHeaders);
   callbacks.onReady();
@@ -325,13 +373,15 @@ export async function executeProvider(account: ProviderAccount, request: ChatReq
   return { ...generated, provider: account.provider, accountId: account.id, model: account.model };
 }
 
-export function classifyProviderError(error: unknown): { retryable: boolean; status?: number; reason: string; modelUnavailable?: boolean; retryAfterMs?: number; headers?: RateLimitHeadersSnapshot } {
+export function classifyProviderError(error: unknown): { retryable: boolean; status?: number; reason: string; errorDetail?: string; modelUnavailable?: boolean; billingRequired?: boolean; retryAfterMs?: number; headers?: RateLimitHeadersSnapshot } {
   if (error instanceof ProviderHttpError) {
     return {
       retryable: error.retryable,
       status: error.status,
       reason: error.message,
+      ...(error.errorDetail ? { errorDetail: error.errorDetail } : {}),
       ...(error.modelUnavailable ? { modelUnavailable: true } : {}),
+      ...(error.billingRequired ? { billingRequired: true } : {}),
       ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
       ...(error.headers ? { headers: error.headers } : {}),
     };
@@ -339,8 +389,8 @@ export function classifyProviderError(error: unknown): { retryable: boolean; sta
   if (error instanceof DOMException && error.name === "AbortError") return { retryable: true, reason: "Provider request timed out" };
   const message = error instanceof Error ? error.message : "";
   if (error instanceof TypeError || /fetch failed|ECONNREFUSED|ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN/i.test(message)) {
-    return { retryable: true, reason: "Provider connection failed (offline or unreachable)" };
+    return { retryable: true, reason: "Provider connection failed (offline or unreachable)", ...(message ? { errorDetail: sanitizeErrorDetail(message) } : {}) };
   }
   const safe = /^(?:OpenAI|openai|openrouter|groq|cerebras|mistral|cloudflare|nvidia|sambanova|ollama|openai-compatible|Gemini|Anthropic|Provider) (?:response|stream|request|reported)/.test(message) ? message.slice(0, 200) : "Provider request failed";
-  return { retryable: true, reason: safe };
+  return { retryable: true, reason: safe, ...(message ? { errorDetail: sanitizeErrorDetail(message) } : {}) };
 }

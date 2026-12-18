@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { LimitsTracker } from "./limits-tracker";
-import { isModelMarkedUnavailable, resetUnifiedModelCatalogCacheForTests } from "./model-catalog";
-import { NoRouteError, routeChat, routeChatStream, StreamCancelledError, StreamInterruptedError } from "./router";
+import { isModelMarkedNonFree, isModelMarkedUnavailable, resetUnifiedModelCatalogCacheForTests } from "./model-catalog";
+import { routingAccounts } from "./model-routing";
+import { compareChat, NoRouteError, routeChat, routeChatStream, StreamCancelledError, StreamInterruptedError } from "./router";
 import type { ProviderAccount } from "./types";
 
 const accounts: ProviderAccount[] = [
@@ -454,6 +455,185 @@ test("marks 404 unavailable models, fails over with metadata, and logs structure
     assert.equal(parsedLogs.some((e) => e.event === "router_attempt" && e.requestId === "req-test-404" && e.model === "deprecated-model-404" && e.isFallback === false), true);
     assert.equal(parsedLogs.some((e) => e.event === "router_failover" && e.requestId === "req-test-404" && e.reason === "model_unavailable" && e.statusCode === 404 && e.nextModel === "live-model-ok"), true);
     assert.equal(parsedLogs.some((e) => e.event === "router_success" && e.requestId === "req-test-404" && e.model === "live-model-ok" && e.fallbackUsed === true), true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.info = originalInfo;
+    resetUnifiedModelCatalogCacheForTests();
+  }
+});
+
+test("caps consecutive 400/404 failures per provider, logs sanitized errorDetail, and emits router_abort on client abort", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalInfo = console.info;
+  resetUnifiedModelCatalogCacheForTests();
+  const leakedToken = "sk-should-be-redacted-from-error-detail-999";
+  const logs: string[] = [];
+  console.info = (...args: unknown[]) => {
+    logs.push(args.map((arg) => String(arg)).join(" "));
+  };
+
+  const pool: ProviderAccount[] = [
+    { id: "cf-1", keyId: "cf:k1", provider: "cloudflare", apiKey: "cf-secret-1", model: "@cf/bad-1", priority: 10, enabled: true, baseUrl: "https://api.cloudflare.com/client/v4/accounts/acct1/ai" },
+    { id: "cf-2", keyId: "cf:k2", provider: "cloudflare", apiKey: "cf-secret-2", model: "@cf/bad-2", priority: 11, enabled: true, baseUrl: "https://api.cloudflare.com/client/v4/accounts/acct1/ai" },
+    { id: "cf-3", keyId: "cf:k3", provider: "cloudflare", apiKey: "cf-secret-3", model: "@cf/bad-3", priority: 12, enabled: true, baseUrl: "https://api.cloudflare.com/client/v4/accounts/acct1/ai" },
+    { id: "groq-ok", keyId: "groq:k1", provider: "groq", apiKey: "gsk-secret-1", model: "groq-good", priority: 20, enabled: true },
+  ];
+
+  const attemptedModels: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/models") || url.includes("/models/search")) {
+      return new Response(JSON.stringify({ data: [], result: [] }), { status: 200 });
+    }
+    const payload = JSON.parse(String(init?.body || "{}")) as { model?: string };
+    attemptedModels.push(payload.model || "");
+    if (url.includes("api.cloudflare.com")) {
+      return new Response(JSON.stringify({ errors: [{ code: 7003, message: `Bad model payload using Bearer ${leakedToken}` }] }), { status: 400 });
+    }
+    return new Response(JSON.stringify({ choices: [{ message: { content: "groq recovered" } }] }), { status: 200 });
+  };
+
+  try {
+    const routed = await routeChat(pool, { messages: [{ role: "user", content: "hello" }] }, new LimitsTracker(), undefined, { requestId: "req-cap-4xx" });
+    assert.equal(routed.result.provider, "groq");
+    // 3rd Cloudflare route must be skipped after 2 consecutive 400 failures
+    assert.deepEqual(attemptedModels, ["@cf/bad-1", "@cf/bad-2", "groq-good"]);
+
+    const parsedLogs = logs.map((line) => { try { return JSON.parse(line) as Record<string, unknown>; } catch { return null; } }).filter((v): v is Record<string, unknown> => Boolean(v));
+    const failoverLog = parsedLogs.find((e) => e.event === "router_failover" && e.requestId === "req-cap-4xx");
+    assert.ok(failoverLog);
+    assert.match(String(failoverLog.errorDetail), /\[7003\] Bad model payload using Bearer \[redacted\]/);
+    assert.equal(logs.some((line) => line.includes(leakedToken)), false);
+
+    // Verify router_abort emission when client aborts an active stream
+    logs.length = 0;
+    const abortController = new AbortController();
+    globalThis.fetch = async () => {
+      abortController.abort();
+      throw new DOMException("Aborted", "AbortError");
+    };
+    await assert.rejects(
+      () => routeChatStream(
+        [{ id: "or-1", provider: "openrouter", apiKey: "sk-or-abort-test", model: "vendor/model:free", priority: 10, enabled: true }],
+        { messages: [{ role: "user", content: "stop" }] },
+        abortController.signal,
+        { onToken: () => undefined },
+        undefined,
+        undefined,
+        new LimitsTracker(),
+        undefined,
+        { requestId: "req-abort-stream" },
+      ),
+      (err: unknown) => err instanceof StreamCancelledError,
+    );
+    const abortParsed = logs.map((line) => { try { return JSON.parse(line) as Record<string, unknown>; } catch { return null; } }).filter((v): v is Record<string, unknown> => Boolean(v));
+    assert.equal(abortParsed.some((e) => e.event === "router_abort" && e.requestId === "req-abort-stream" && e.reason === "client_aborted"), true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.info = originalInfo;
+    resetUnifiedModelCatalogCacheForTests();
+  }
+});
+
+test("runtime billing/402/limit:0 errors mark model non-free and exclude it from subsequent routing", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalInfo = console.info;
+  resetUnifiedModelCatalogCacheForTests();
+  const logs: string[] = [];
+  console.info = (...args: unknown[]) => { logs.push(args.map((a) => String(a)).join(" ")); };
+
+  const pool: ProviderAccount[] = [
+    { id: "gem-billed", keyId: "env:gemini:k1", provider: "gemini", apiKey: "AIza-billing-test", model: "gemini-billed-model", priority: 10, enabled: true },
+    { id: "groq-free", keyId: "env:groq:k1", provider: "groq", apiKey: "gsk-free-test", model: "groq-free-chat", priority: 20, enabled: true },
+  ];
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("generativelanguage")) {
+      return new Response(JSON.stringify({ error: { message: "Free tier not available; quota limit: 0" } }), {
+        status: 429,
+        headers: { "x-ratelimit-limit-requests": "0" },
+      });
+    }
+    return new Response(JSON.stringify({ choices: [{ message: { content: "free route ok" } }] }), { status: 200 });
+  };
+
+  try {
+    const routed = await routeChat(
+      pool,
+      { messages: [{ role: "user", content: "hi" }], preferredAccountId: "gem-billed", escalateToGemini: true },
+      new LimitsTracker(),
+      undefined,
+      { requestId: "req-billing-evict" },
+    );
+    assert.equal(routed.result.provider, "groq");
+    assert.equal(routed.fallbackReason, "gemini billing_required");
+    assert.equal(isModelMarkedNonFree("gemini", "gemini-billed-model", "env:gemini:k1"), true);
+
+    const parsed = logs.map((l) => { try { return JSON.parse(l) as Record<string, unknown>; } catch { return null; } }).filter((v): v is Record<string, unknown> => Boolean(v));
+    assert.equal(parsed.some((e) => e.event === "router_failover" && e.reason === "billing_required"), true);
+
+    const nextRoutes = await routingAccounts("chat", undefined, pool, undefined, { escalateToGemini: true });
+    assert.deepEqual(nextRoutes.map((r) => r.model), ["groq-free-chat"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.info = originalInfo;
+    resetUnifiedModelCatalogCacheForTests();
+  }
+});
+
+test("compareChat logs redacted compare_attempt/compare_error and auto-evicts 404 and 402 models", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalInfo = console.info;
+  resetUnifiedModelCatalogCacheForTests();
+  const secret = "gsk_compare_secret_token_should_redact";
+  const logs: string[] = [];
+  console.info = (...args: unknown[]) => { logs.push(args.map((a) => String(a)).join(" ")); };
+
+  const pool: ProviderAccount[] = [
+    { id: "groq-dep", keyId: "env:groq:k1", label: "groq-primary", provider: "groq", apiKey: secret, model: "llama-3.1-8b-retired", priority: 10, enabled: true },
+    { id: "or-paid", keyId: "env:or:k1", label: "or-primary", provider: "openrouter", apiKey: "sk-or-compare-secret", model: "vendor/paid-in-compare", priority: 20, enabled: true },
+    { id: "nv-ok", keyId: "env:nv:k1", label: "nvidia-primary", provider: "nvidia", apiKey: "nvapi-compare-secret", model: "live-nvidia-model", priority: 30, enabled: true },
+  ];
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/models")) {
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    }
+    if (url.includes("api.groq.com")) {
+      return new Response(JSON.stringify({ error: { message: `Model deprecated using ${secret}` } }), { status: 404 });
+    }
+    if (url.includes("openrouter.ai")) {
+      return new Response(JSON.stringify({ error: { message: "Payment required for paid model" } }), { status: 402 });
+    }
+    return new Response(JSON.stringify({ choices: [{ message: { content: "compare ok" } }] }), { status: 200 });
+  };
+
+  try {
+    const results = await compareChat(
+      pool,
+      { messages: [{ role: "user", content: "compare test" }] },
+      new LimitsTracker(),
+      undefined,
+      { requestId: "req-compare-test" },
+    );
+
+    assert.equal(results.length, 3);
+    assert.equal(results[0]?.ok, false);
+    assert.equal(results[1]?.ok, false);
+    assert.equal(results[2]?.ok, true);
+    assert.equal(isModelMarkedUnavailable("groq", "llama-3.1-8b-retired"), true);
+    assert.equal(isModelMarkedNonFree("openrouter", "vendor/paid-in-compare", "env:or:k1"), true);
+
+    assert.equal(logs.some((l) => l.includes(secret)), false);
+    const parsed = logs.map((l) => { try { return JSON.parse(l) as Record<string, unknown>; } catch { return null; } }).filter((v): v is Record<string, unknown> => Boolean(v));
+    assert.equal(parsed.filter((e) => e.event === "compare_attempt" && e.requestId === "req-compare-test").length, 3);
+    const groqErr = parsed.find((e) => e.event === "compare_error" && e.provider === "groq");
+    assert.ok(groqErr);
+    assert.equal(groqErr.reason, "model_unavailable");
+    assert.equal(String(groqErr.errorDetail).includes(secret), false);
+    assert.match(String(groqErr.errorDetail), /\[redacted\]/);
   } finally {
     globalThis.fetch = originalFetch;
     console.info = originalInfo;

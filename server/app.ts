@@ -45,9 +45,9 @@ const agentSchema = z.object({
 const idSchema = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/);
 const commandSchema = z.object({ command: z.enum(allowedCommands) });
 const conversationIdSchema = z.string().uuid();
-const routeMetadataSchema = z.object({ provider: z.string().trim().min(1).max(60), accountId: z.string().trim().min(1).max(240), model: z.string().trim().min(1).max(240), failedAttempts: z.number().int().min(0).max(100), latencyMs: z.number().int().min(0).max(3_600_000).optional(), fallbackUsed: z.boolean().optional(), fallbackReason: z.string().max(240).optional() }).strict();
+const routeMetadataSchema = z.object({ provider: z.string().trim().min(1).max(60), accountId: z.string().trim().min(1).max(240), model: z.string().trim().min(1).max(240), failedAttempts: z.number().int().min(0).max(100), latencyMs: z.number().int().min(0).max(3_600_000).optional(), fallbackUsed: z.boolean().optional(), fallbackReason: z.string().max(240).nullable().optional().transform((value) => value ?? undefined) }).strict();
 const persistedUsageSchema=z.object({inputTokens:z.number().int().nonnegative().optional(),outputTokens:z.number().int().nonnegative().optional(),totalTokens:z.number().int().nonnegative().optional(),reasoningTokens:z.number().int().nonnegative().optional()}).strict();
-const persistedMessageSchema = z.object({ id: z.string().uuid(), role: z.enum(["user", "assistant"]), text: z.string().max(200_000), createdAt: z.string().datetime(), route: routeMetadataSchema.optional(), error: z.boolean().optional(), streamState: z.enum(["streaming", "complete", "interrupted", "cancelled"]).optional(), recovery: z.string().max(1_000).optional(),generationId:z.string().uuid().optional(),usage:persistedUsageSchema.optional(),finishReason:z.string().max(100).optional() }).strict();
+const persistedMessageSchema = z.object({ id: z.string().uuid(), role: z.enum(["user", "assistant"]), text: z.string().max(200_000), createdAt: z.string().datetime(), updatedAt: z.string().datetime().optional(), route: routeMetadataSchema.optional(), error: z.boolean().optional(), streamState: z.enum(["streaming", "complete", "interrupted", "cancelled"]).optional(), recovery: z.string().max(1_000).optional(),generationId:z.string().uuid().optional(),usage:persistedUsageSchema.optional(),finishReason:z.string().max(100).optional() }).strict();
 const importedMessageSchema = persistedMessageSchema.omit({ id: true, createdAt: true });
 const conversationTitleSchema = z.string().trim().min(1).max(120);
 const listConversationsSchema = z.object({ limit: z.coerce.number().int().min(1).max(100).default(30), cursor: z.string().max(500).optional(), search: z.string().trim().min(1).max(120).optional(),archived:z.enum(["true","false","all"]).default("false") }).strict();
@@ -117,6 +117,7 @@ export function createApp(dependencies: { conversations?: ConversationRepository
   const userId=(response:express.Response)=>response.locals.auth!.user.id;
   const workspaceId=(response:express.Response)=>response.locals.auth!.workspace.id;
   const conversationWorkspace=async(response:express.Response)=>(await conversations.ensureWorkspace(userId(response),response.locals.auth!.workspace.name,workspaceId(response))).id;
+  const logConversationDbError=(response:express.Response,action:string,error:unknown)=>{const code=error&&typeof error==="object"&&"code" in error?String((error as {code?:unknown}).code??""):"";const message=error instanceof Error?error.message.replace(/\s+/g," ").trim().slice(0,200):"Unknown database error";console.error(JSON.stringify({level:"error",event:"conversation_db_error",requestId:response.locals.requestId||"",action,...(code?{code}:{}),message}));};
   const userProviderAccounts=(response:express.Response)=>authEnabled?[...security.routeAccounts(userId(response),workspaceId(response)),...loadProviderAccounts()]:loadProviderAccounts();
   const openRouterDiscoveryKey=(response:express.Response)=>userProviderAccounts(response)?.find((account)=>account.provider==="openrouter")?.apiKey;
   const activeLimitsTracker=(response:express.Response)=>workspaceLimitsTracker(security,workspaceId(response));
@@ -275,46 +276,46 @@ export function createApp(dependencies: { conversations?: ConversationRepository
     const parsed = z.object({ title: conversationTitleSchema.optional() }).strict().safeParse(request.body);
     if (!parsed.success) { response.status(400).json({ error: "Invalid conversation", details: parsed.error.flatten() }); return; }
     try { response.status(201).json({ conversation: await conversations.create(await conversationWorkspace(response),parsed.data.title) }); }
-    catch { response.status(503).json({ error: "Conversation database unavailable" }); }
+    catch (error) { logConversationDbError(response,"create_conversation",error); response.status(503).json({ error: "Conversation database unavailable" }); }
   });
 
   app.get("/api/conversations", async (request, response) => {
     const parsed = listConversationsSchema.safeParse(request.query);
     if (!parsed.success) { response.status(400).json({ error: "Invalid conversation pagination", details: parsed.error.flatten() }); return; }
     try { response.json(await conversations.list(await conversationWorkspace(response),{...parsed.data,archived:parsed.data.archived==="all"?"all":parsed.data.archived==="true"})); }
-    catch (error) { response.status(error instanceof Error && /cursor/i.test(error.message) ? 400 : 503).json({ error: error instanceof Error && /cursor/i.test(error.message) ? error.message : "Conversation database unavailable" }); }
+    catch (error) { const isCursor=error instanceof Error&&/cursor/i.test(error.message); if(!isCursor)logConversationDbError(response,"list_conversations",error); response.status(isCursor ? 400 : 503).json({ error: isCursor ? (error as Error).message : "Conversation database unavailable" }); }
   });
 
   app.get("/api/conversations/search", async (request, response) => {
     const parsed = listConversationsSchema.extend({ q: z.string().trim().min(1).max(120) }).safeParse(request.query);
     if (!parsed.success) { response.status(400).json({ error: "Invalid conversation search", details: parsed.error.flatten() }); return; }
     try { response.json(await conversations.list(await conversationWorkspace(response),{ limit: parsed.data.limit, cursor: parsed.data.cursor, search: parsed.data.q,archived:parsed.data.archived==="all"?"all":parsed.data.archived==="true" })); }
-    catch (error) { response.status(error instanceof Error && /cursor/i.test(error.message) ? 400 : 503).json({ error: error instanceof Error && /cursor/i.test(error.message) ? error.message : "Conversation database unavailable" }); }
+    catch (error) { const isCursor=error instanceof Error&&/cursor/i.test(error.message); if(!isCursor)logConversationDbError(response,"search_conversations",error); response.status(isCursor ? 400 : 503).json({ error: isCursor ? (error as Error).message : "Conversation database unavailable" }); }
   });
 
   app.post("/api/conversations/import", async (request, response) => {
     const parsed = importConversationsSchema.safeParse(request.body);
     if (!parsed.success) { response.status(400).json({ error: "Invalid conversation import", details: parsed.error.flatten() }); return; }
     try { const imported = await conversations.import(await conversationWorkspace(response),parsed.data.importId,parsed.data.conversations); response.status(imported.duplicate?200:201).json({ imported: imported.conversations.length, conversations: imported.conversations,duplicate:imported.duplicate }); }
-    catch { response.status(503).json({ error: "Conversation database unavailable" }); }
+    catch (error) { logConversationDbError(response,"import_conversations",error); response.status(503).json({ error: "Conversation database unavailable" }); }
   });
 
   app.delete("/api/conversations", async (request, response) => {
     const parsed = z.object({ confirm: z.literal("DELETE_ALL") }).strict().safeParse(request.body);
     if (!parsed.success) { response.status(400).json({ error: "Explicit delete confirmation is required" }); return; }
     try { response.json({ deleted: await conversations.deleteAll(await conversationWorkspace(response)) }); }
-    catch { response.status(503).json({ error: "Conversation database unavailable" }); }
+    catch (error) { logConversationDbError(response,"delete_all_conversations",error); response.status(503).json({ error: "Conversation database unavailable" }); }
   });
 
-  app.get("/api/conversations/export",async(_request,response)=>{try{const data=await conversations.exportWorkspace(await conversationWorkspace(response));response.setHeader("content-disposition",`attachment; filename="fate-workspace-${new Date().toISOString().slice(0,10)}.json"`);response.json({exportedAt:new Date().toISOString(),providerLogNotice:"Deleting FATE data cannot delete logs retained by upstream providers.",...data});}catch{response.status(503).json({error:"Conversation database unavailable"});}});
+  app.get("/api/conversations/export",async(_request,response)=>{try{const data=await conversations.exportWorkspace(await conversationWorkspace(response));response.setHeader("content-disposition",`attachment; filename="fate-workspace-${new Date().toISOString().slice(0,10)}.json"`);response.json({exportedAt:new Date().toISOString(),providerLogNotice:"Deleting FATE data cannot delete logs retained by upstream providers.",...data});}catch(error){logConversationDbError(response,"export_workspace",error);response.status(503).json({error:"Conversation database unavailable"});}});
 
-  app.get("/api/conversations/:id/export",async(request,response)=>{if(!conversationIdSchema.safeParse(request.params.id).success){response.status(400).json({error:"Invalid conversation ID"});return;}try{const conversation=await conversations.exportConversation(await conversationWorkspace(response),request.params.id);if(!conversation){response.status(404).json({error:"Conversation not found"});return;}response.setHeader("content-disposition",`attachment; filename="fate-conversation-${conversation.id}.json"`);response.json({exportedAt:new Date().toISOString(),providerLogNotice:"Deleting FATE data cannot delete logs retained by upstream providers.",conversation});}catch{response.status(503).json({error:"Conversation database unavailable"});}});
+  app.get("/api/conversations/:id/export",async(request,response)=>{if(!conversationIdSchema.safeParse(request.params.id).success){response.status(400).json({error:"Invalid conversation ID"});return;}try{const conversation=await conversations.exportConversation(await conversationWorkspace(response),request.params.id);if(!conversation){response.status(404).json({error:"Conversation not found"});return;}response.setHeader("content-disposition",`attachment; filename="fate-conversation-${conversation.id}.json"`);response.json({exportedAt:new Date().toISOString(),providerLogNotice:"Deleting FATE data cannot delete logs retained by upstream providers.",conversation});}catch(error){logConversationDbError(response,"export_conversation",error);response.status(503).json({error:"Conversation database unavailable"});}});
 
   app.get("/api/conversations/:id", async (request, response) => {
     if (!conversationIdSchema.safeParse(request.params.id).success) { response.status(400).json({ error: "Invalid conversation ID" }); return; }
     const query=z.object({limit:z.coerce.number().int().min(1).max(500).default(100),cursor:z.string().max(500).optional()}).safeParse(request.query);if(!query.success){response.status(400).json({error:"Invalid message pagination"});return;}
     try { const conversation = await conversations.load(await conversationWorkspace(response),request.params.id,query.data); if (!conversation) { response.status(404).json({ error: "Conversation not found" }); return; } response.json({ conversation }); }
-    catch { response.status(503).json({ error: "Conversation database unavailable" }); }
+    catch (error) { logConversationDbError(response,"load_conversation",error); response.status(503).json({ error: "Conversation database unavailable" }); }
   });
 
   app.patch("/api/conversations/:id", async (request, response) => {
@@ -322,7 +323,7 @@ export function createApp(dependencies: { conversations?: ConversationRepository
     const parsed = z.object({ title: conversationTitleSchema }).strict().safeParse(request.body);
     if (!parsed.success) { response.status(400).json({ error: "Invalid conversation title", details: parsed.error.flatten() }); return; }
     try { const conversation = await conversations.rename(await conversationWorkspace(response),request.params.id, parsed.data.title); if (!conversation) { response.status(404).json({ error: "Conversation not found" }); return; } response.json({ conversation }); }
-    catch { response.status(503).json({ error: "Conversation database unavailable" }); }
+    catch (error) { logConversationDbError(response,"rename_conversation",error); response.status(503).json({ error: "Conversation database unavailable" }); }
   });
 
   app.put("/api/conversations/:id/messages", async (request, response) => {
@@ -330,18 +331,18 @@ export function createApp(dependencies: { conversations?: ConversationRepository
     const parsed = z.object({ title: conversationTitleSchema.optional(), messages: z.array(persistedMessageSchema).max(500) }).strict().safeParse(request.body);
     if (!parsed.success) { response.status(400).json({ error: "Invalid conversation messages", details: parsed.error.flatten() }); return; }
     try { const conversation = await conversations.replaceMessages(await conversationWorkspace(response),request.params.id, parsed.data.messages as PersistedMessage[], parsed.data.title); if (!conversation) { response.status(404).json({ error: "Conversation not found" }); return; } response.json({ conversation }); }
-    catch { response.status(503).json({ error: "Conversation database unavailable" }); }
+    catch (error) { logConversationDbError(response,"replace_messages",error); response.status(503).json({ error: "Conversation database unavailable" }); }
   });
 
   app.delete("/api/conversations/:id", async (request, response) => {
     if (!conversationIdSchema.safeParse(request.params.id).success) { response.status(400).json({ error: "Invalid conversation ID" }); return; }
     try { if (!await conversations.delete(await conversationWorkspace(response),request.params.id)) { response.status(404).json({ error: "Conversation not found" }); return; } response.status(204).end(); }
-    catch { response.status(503).json({ error: "Conversation database unavailable" }); }
+    catch (error) { logConversationDbError(response,"delete_conversation",error); response.status(503).json({ error: "Conversation database unavailable" }); }
   });
 
-  app.patch("/api/conversations/:id/archive",async(request,response)=>{if(!conversationIdSchema.safeParse(request.params.id).success){response.status(400).json({error:"Invalid conversation ID"});return;}const parsed=z.object({archived:z.boolean()}).strict().safeParse(request.body);if(!parsed.success){response.status(400).json({error:"Invalid archive state"});return;}try{const conversation=await conversations.archive(await conversationWorkspace(response),request.params.id,parsed.data.archived);if(!conversation){response.status(404).json({error:"Conversation not found"});return;}response.json({conversation});}catch{response.status(503).json({error:"Conversation database unavailable"});}});
+  app.patch("/api/conversations/:id/archive",async(request,response)=>{if(!conversationIdSchema.safeParse(request.params.id).success){response.status(400).json({error:"Invalid conversation ID"});return;}const parsed=z.object({archived:z.boolean()}).strict().safeParse(request.body);if(!parsed.success){response.status(400).json({error:"Invalid archive state"});return;}try{const conversation=await conversations.archive(await conversationWorkspace(response),request.params.id,parsed.data.archived);if(!conversation){response.status(404).json({error:"Conversation not found"});return;}response.json({conversation});}catch(error){logConversationDbError(response,"archive_conversation",error);response.status(503).json({error:"Conversation database unavailable"});}});
 
-  app.post("/api/conversations/:id/messages",async(request,response)=>{if(!conversationIdSchema.safeParse(request.params.id).success){response.status(400).json({error:"Invalid conversation ID"});return;}const parsed=persistedMessageSchema.safeParse(request.body);if(!parsed.success||parsed.success&&parsed.data.role!=="user"){response.status(400).json({error:"Invalid user message"});return;}try{const message=await conversations.appendMessage(await conversationWorkspace(response),request.params.id,parsed.data as PersistedMessage);if(!message){response.status(404).json({error:"Conversation not found"});return;}response.status(201).json({message});}catch{response.status(503).json({error:"Conversation database unavailable"});}});
+  app.post("/api/conversations/:id/messages",async(request,response)=>{if(!conversationIdSchema.safeParse(request.params.id).success){response.status(400).json({error:"Invalid conversation ID"});return;}const parsed=persistedMessageSchema.safeParse(request.body);if(!parsed.success||parsed.success&&parsed.data.role!=="user"){response.status(400).json({error:"Invalid user message"});return;}try{const message=await conversations.appendMessage(await conversationWorkspace(response),request.params.id,parsed.data as PersistedMessage);if(!message){response.status(404).json({error:"Conversation not found"});return;}response.status(201).json({message});}catch(error){logConversationDbError(response,"append_message",error);response.status(503).json({error:"Conversation database unavailable"});}});
 
   app.get("/api/agent/workspace", async (_request, response) => {
     try {
@@ -411,7 +412,7 @@ export function createApp(dependencies: { conversations?: ConversationRepository
     request.once("aborted", abort);
     response.once("close", abort);
     let persistenceWorkspaceId:string|null=null;
-    if(parsed.data.conversationId&&parsed.data.userMessageId&&parsed.data.assistantMessageId){const last=parsed.data.messages.at(-1);if(last?.role!=="user"){activeGenerations.delete(generationId);removeDisconnectListeners();response.status(400).json({error:"The persisted chat request must end with a user message"});return;}try{persistenceWorkspaceId=await conversationWorkspace(response);const created=await conversations.beginGeneration(persistenceWorkspaceId,{id:generationId,conversationId:parsed.data.conversationId,userMessage:{id:parsed.data.userMessageId,content:last.content,createdAt:new Date().toISOString()},assistantMessageId:parsed.data.assistantMessageId,routingMode:parsed.data.preferredAccountId?"manual":"automatic",preferredAccountId:parsed.data.preferredAccountId});if(!created){activeGenerations.delete(generationId);removeDisconnectListeners();response.status(404).json({error:"Conversation not found"});return;}}catch{activeGenerations.delete(generationId);removeDisconnectListeners();response.status(503).json({error:"Conversation database unavailable"});return;}}
+    if(parsed.data.conversationId&&parsed.data.userMessageId&&parsed.data.assistantMessageId){const last=parsed.data.messages.at(-1);if(last?.role!=="user"){activeGenerations.delete(generationId);removeDisconnectListeners();response.status(400).json({error:"The persisted chat request must end with a user message"});return;}try{persistenceWorkspaceId=await conversationWorkspace(response);const created=await conversations.beginGeneration(persistenceWorkspaceId,{id:generationId,conversationId:parsed.data.conversationId,userMessage:{id:parsed.data.userMessageId,content:last.content,createdAt:new Date().toISOString()},assistantMessageId:parsed.data.assistantMessageId,routingMode:parsed.data.preferredAccountId?"manual":"automatic",preferredAccountId:parsed.data.preferredAccountId});if(!created){activeGenerations.delete(generationId);removeDisconnectListeners();response.status(404).json({error:"Conversation not found"});return;}}catch(error){logConversationDbError(response,"begin_generation",error);activeGenerations.delete(generationId);removeDisconnectListeners();response.status(503).json({error:"Conversation database unavailable"});return;}}
     const tracker = activeLimitsTracker(response);
     const configured = userProviderAccounts(response);
     let accounts;
@@ -454,7 +455,7 @@ export function createApp(dependencies: { conversations?: ConversationRepository
       const route = { provider: routed.result.provider, accountId: routed.result.accountId, model: routed.result.model, failedAttempts: routed.attempts.length, fallbackUsed: routed.fallbackUsed, ...(routed.fallbackReason ? { fallbackReason: routed.fallbackReason } : {}), latencyMs };
       recordRequest(true, latencyMs, routed.attempts.length);
       if (authEnabled) security.recordUsage({ userId: userId(response),workspaceId:workspaceId(response), requestId: generationId, kind: "chat", provider: routed.result.provider, model: routed.result.model, accountId: routed.result.accountId, status: "success", latencyMs, failoverAttempts: routed.attempts.length, ...routed.result.usage, ...await verifiedUsageCost(routed.result) });
-      if(checkpointTimer){clearTimeout(checkpointTimer);checkpointTimer=null;}await checkpointChain;if(persistenceWorkspaceId){const finishedAttempt=activeAttempt as {provider:string;accountId:string;model:string;position:number;startedAt:string;startedMs:number}|null;if(finishedAttempt)await conversations.recordRouteAttempt(persistenceWorkspaceId,generationId,{provider:finishedAttempt.provider,accountId:finishedAttempt.accountId,model:finishedAttempt.model,position:finishedAttempt.position,status:"succeeded",latencyMs:Date.now()-finishedAttempt.startedMs,startedAt:finishedAttempt.startedAt,completedAt:new Date().toISOString()});await conversations.finalizeGeneration(persistenceWorkspaceId,generationId,{status:"complete",text:routed.result.text,provider:routed.result.provider,accountId:routed.result.accountId,model:routed.result.model,finishReason:routed.result.finishReason,latencyMs,inputTokens:routed.result.usage?.inputTokens,outputTokens:routed.result.usage?.outputTokens,failedAttempts:routed.attempts.length,fallbackReason:routed.fallbackReason,completedAt:new Date().toISOString()});}
+      if(checkpointTimer){clearTimeout(checkpointTimer);checkpointTimer=null;}await checkpointChain;if(persistenceWorkspaceId){const finishedAttempt=activeAttempt as {provider:string;accountId:string;model:string;position:number;startedAt:string;startedMs:number}|null;if(finishedAttempt)await conversations.recordRouteAttempt(persistenceWorkspaceId,generationId,{provider:finishedAttempt.provider,accountId:finishedAttempt.accountId,model:finishedAttempt.model,position:finishedAttempt.position,status:"succeeded",latencyMs:Date.now()-finishedAttempt.startedMs,startedAt:finishedAttempt.startedAt,completedAt:new Date().toISOString()});await conversations.finalizeGeneration(persistenceWorkspaceId,generationId,{status:"complete",text:routed.result.text,provider:routed.result.provider,accountId:routed.result.accountId,model:routed.result.model,finishReason:routed.result.finishReason,latencyMs,inputTokens:routed.result.usage?.inputTokens,outputTokens:routed.result.usage?.outputTokens,failedAttempts:routed.attempts.length,fallbackUsed:routed.fallbackUsed,fallbackReason:routed.fallbackReason,completedAt:new Date().toISOString()});}
       send("usage", { available:Boolean(routed.result.usage),usage:routed.result.usage??null });
       send("generation_completed", { message: routed.result.text, route,usage:routed.result.usage??null,finishReason:routed.result.finishReason??null });
     } catch (error) {
@@ -497,7 +498,7 @@ export function createApp(dependencies: { conversations?: ConversationRepository
       return;
     }
     const startedAt = Date.now();
-    const results = await compareChat(accounts, parsed.data, tracker, workspaceId(response));
+    const results = await compareChat(accounts, parsed.data, tracker, workspaceId(response), { requestId: response.locals.requestId });
     const successCount = results.filter((item) => item.ok).length;
     recordRequest(successCount > 0, Date.now() - startedAt, results.length - successCount);
     if (authEnabled) for (const result of results) security.recordUsage({ userId: userId(response),workspaceId:workspaceId(response), requestId: response.locals.requestId || randomUUID(), kind: "compare", provider: result.provider, model: result.model, accountId: result.accountId, status: result.ok ? "success" : "failure", errorCategory: result.ok ? undefined : "provider_error", latencyMs: result.latencyMs, failoverAttempts: 0, ...(result.ok ? result.usage : {}), ...(result.ok ? await verifiedUsageCost(result) : {}) });

@@ -100,10 +100,12 @@ export function normalizeOpenRouterModel(model: OpenRouterModelPayload, programm
   if (typeof model.id !== "string" || !model.id.trim()) return null;
   const id = model.id.trim();
   if (id.length > 240 || !MODEL_ID_PATTERN.test(id)) return null;
+  const rawPricingEntries = Object.values(model.pricing ?? {}).filter((value) => value !== undefined && value !== null);
+  const parsedPrices = rawPricingEntries.map(numericPrice);
+  const allPricesZero = rawPricingEntries.length > 0 && parsedPrices.every((value) => value === 0);
   const prompt = numericPrice(model.pricing?.prompt);
   const completion = numericPrice(model.pricing?.completion);
-  const knownPrices = Object.values(model.pricing ?? {}).map(numericPrice).filter((value): value is number => value !== null);
-  const free = prompt === 0 && completion === 0 && knownPrices.length > 0 && knownPrices.every((value) => value === 0);
+  const free = prompt === 0 && completion === 0 && allPricesZero;
   const expirationDate = typeof model.expiration_date === "string" ? model.expiration_date : null;
   return {
     id,
@@ -217,6 +219,22 @@ export function markOpenRouterModelUnavailable(modelId: string): boolean {
       if (item.id === modelId && item.available) {
         changed = true;
         return { ...item, available: false };
+      }
+      return item;
+    }),
+  };
+  return changed;
+}
+
+export function markOpenRouterModelNonFree(modelId: string): boolean {
+  if (!cached) return false;
+  let changed = false;
+  cached = {
+    ...cached,
+    models: cached.models.map((item) => {
+      if (item.id === modelId && (item.free || item.available)) {
+        changed = true;
+        return { ...item, free: false, available: false };
       }
       return item;
     }),
