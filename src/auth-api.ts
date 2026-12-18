@@ -4,11 +4,89 @@ export interface AuthWorkspace{id:string;name:string;slug:string;status:string;r
 export interface SessionState{user:AuthUser;workspace:AuthWorkspace;csrfToken:string;expiresAt:string;idleExpiresAt:string}
 export interface ActiveSession{id:string;current:boolean;device:string;createdAt:string;lastSeenAt:string;expiresAt:string}
 let csrfToken="";
+export const BACKEND_UNCONNECTED_ERROR="Backend API is not connected on this deployment. Deploy the Node backend or configure /api rewrites.";
+
+function configuredApiBaseUrl():string{
+  const meta=import.meta as unknown as {env?:{VITE_API_BASE_URL?:string}};
+  return (meta.env?.VITE_API_BASE_URL||"").trim().replace(/\/+$/,"");
+}
+
+function resolveApiInput(input:RequestInfo|URL):RequestInfo|URL{
+  const base=configuredApiBaseUrl();
+  if(!base||typeof input!=="string"||!input.startsWith("/"))return input;
+  return `${base}${input}`;
+}
+
+function requestCredentials():RequestCredentials{
+  return configuredApiBaseUrl()?"include":"same-origin";
+}
+
+export async function parseApiJson<T>(response:Response,fallbackError:string):Promise<T&{error?:string}>{
+  const contentType=(response.headers.get("content-type")||"").toLowerCase();
+  const raw=await response.text();
+  if(!raw.trim()){
+    if(response.status===404||response.status===405||response.status===502||response.status===503){
+      throw new Error(BACKEND_UNCONNECTED_ERROR);
+    }
+    return {} as T&{error?:string};
+  }
+  const looksJson=contentType.includes("application/json")||raw.trim().startsWith("{")||raw.trim().startsWith("[");
+  if(!looksJson){
+    if(response.status===404||response.status===405||response.status===502||response.status===503||raw.trim().startsWith("<")){
+      throw new Error(BACKEND_UNCONNECTED_ERROR);
+    }
+    throw new Error(fallbackError);
+  }
+  try{
+    return JSON.parse(raw) as T&{error?:string};
+  }catch{
+    if(response.status===404||response.status===405||response.status===502||response.status===503){
+      throw new Error(BACKEND_UNCONNECTED_ERROR);
+    }
+    throw new Error(fallbackError);
+  }
+}
+
 export function setCsrfToken(value:string){csrfToken=value;}
-export async function apiFetch(input:RequestInfo|URL,init:RequestInit={}){const method=(init.method||"GET").toUpperCase(),headers=new Headers(init.headers);if(!["GET","HEAD","OPTIONS"].includes(method)&&csrfToken)headers.set("x-csrf-token",csrfToken);const response=await fetch(input,{...init,headers,credentials:"same-origin"});if(response.status===401&&typeof window!=="undefined")window.dispatchEvent(new CustomEvent("fate-session-expired"));return response;}
-async function json<T>(path:string,init?:RequestInit){const response=await apiFetch(path,init),body=await response.json().catch(()=>({})) as T&{error?:string};if(!response.ok)throw new Error(body.error||"Request failed");return body;}
-export async function currentSession(){const response=await fetch("/api/auth/session",{credentials:"same-origin"});if(!response.ok)return null;const body=await response.json() as SessionState;setCsrfToken(body.csrfToken);return body;}
-export async function authenticate(mode:"login"|"register",values:{email:string;password:string;displayName?:string}){const response=await fetch(`/api/auth/${mode}`,{method:"POST",headers:{"content-type":"application/json"},credentials:"same-origin",body:JSON.stringify(values)}),body=await response.json() as Partial<SessionState>&{error?:string};if(!response.ok||!body.user||!body.workspace||!body.csrfToken)throw new Error(body.error||"Authentication failed");setCsrfToken(body.csrfToken);return body as SessionState;}
+export async function apiFetch(input:RequestInfo|URL,init:RequestInit={}){
+  const method=(init.method||"GET").toUpperCase(),headers=new Headers(init.headers);
+  if(!["GET","HEAD","OPTIONS"].includes(method)&&csrfToken)headers.set("x-csrf-token",csrfToken);
+  const response=await fetch(resolveApiInput(input),{...init,headers,credentials:requestCredentials()});
+  if(response.status===401&&typeof window!=="undefined")window.dispatchEvent(new CustomEvent("fate-session-expired"));
+  return response;
+}
+async function json<T>(path:string,init?:RequestInit){
+  const response=await apiFetch(path,init);
+  const body=await parseApiJson<T>(response,"Request failed");
+  if(!response.ok)throw new Error(body.error||(response.status===404?BACKEND_UNCONNECTED_ERROR:"Request failed"));
+  return body;
+}
+export async function currentSession(){
+  try{
+    const response=await fetch(resolveApiInput("/api/auth/session"),{credentials:requestCredentials()});
+    if(!response.ok)return null;
+    const contentType=(response.headers.get("content-type")||"").toLowerCase();
+    if(!contentType.includes("application/json"))return null;
+    const body=await response.json() as Partial<SessionState>;
+    if(!body.user||!body.workspace||!body.csrfToken)return null;
+    setCsrfToken(body.csrfToken);
+    return body as SessionState;
+  }catch{
+    return null;
+  }
+}
+export async function authenticate(mode:"login"|"register",values:{email:string;password:string;displayName?:string}){
+  let response:Response;
+  try{
+    response=await fetch(resolveApiInput(`/api/auth/${mode}`),{method:"POST",headers:{"content-type":"application/json"},credentials:requestCredentials(),body:JSON.stringify(values)});
+  }catch{
+    throw new Error(BACKEND_UNCONNECTED_ERROR);
+  }
+  const body=await parseApiJson<Partial<SessionState>>(response,"Authentication failed");
+  if(!response.ok||!body.user||!body.workspace||!body.csrfToken)throw new Error(body.error||(response.status===404?BACKEND_UNCONNECTED_ERROR:"Authentication failed"));
+  setCsrfToken(body.csrfToken);
+  return body as SessionState;
+}
 export async function logout(){const response=await apiFetch("/api/auth/logout",{method:"POST",headers:{"content-type":"application/json"},body:"{}"});if(!response.ok)throw new Error("Logout failed");setCsrfToken("");}
 export async function logoutAll(includeCurrent=true){await json("/api/auth/logout-all",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({includeCurrent})});if(includeCurrent)setCsrfToken("");}
 export async function listWorkspaces(){return json<{workspaces:AuthWorkspace[];activeWorkspaceId:string}>("/api/workspaces");}

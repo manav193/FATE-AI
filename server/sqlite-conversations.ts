@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { databaseFilePath } from "./config";
 import { applyConversationMigrations } from "./conversation-migrations";
 import { stableId,timestamp,type BeginGenerationInput,type ConversationListOptions,type ConversationPage,type ConversationRecord,type ConversationRepository,type ConversationSummary,type FinalizeGenerationInput,type GenerationRecord,type ImportResult,type MessagePageOptions,type PersistedMessage,type RouteAttemptInput,type RouteAttemptRecord,type WorkspaceRecord } from "./conversations";
 
@@ -46,5 +47,5 @@ export class SqliteConversationRepository implements ConversationRepository{
 }
 
 let defaultRepository:SqliteConversationRepository|null=null;
-export function conversationRepository(){if(!defaultRepository)defaultRepository=new SqliteConversationRepository(process.env.FATE_DATABASE_PATH||path.join(process.cwd(),".fate-ai","fate-ai.sqlite"));return defaultRepository;}
+export function conversationRepository(){if(!defaultRepository)defaultRepository=new SqliteConversationRepository(databaseFilePath());return defaultRepository;}
 export function closeConversationDatabase(){defaultRepository?.close();defaultRepository=null;}

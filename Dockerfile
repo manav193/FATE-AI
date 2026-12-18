@@ -6,7 +6,7 @@ COPY . .
 RUN npm test && npm run lint && npm run build && npm prune --omit=dev
 
 FROM node:24-bookworm-slim AS runtime
-ENV NODE_ENV=production HOST=0.0.0.0 PORT=4174
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=4174 FATE_DATABASE_DIR=/app/data FATE_AGENT_WORKSPACES_ROOT=/app/workspace FATE_TRUST_PROXY=1
 WORKDIR /app
 RUN groupadd --system fate && useradd --system --gid fate --home /app fate
 COPY --from=build --chown=fate:fate /app/package.json /app/package-lock.json ./

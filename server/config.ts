@@ -1,5 +1,6 @@
 import dotenv from "dotenv";
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import type { ProviderAccount, ProviderName } from "./types";
 
 export const ALL_PROVIDERS: readonly ProviderName[] = [
@@ -394,4 +395,12 @@ export const discoveryCacheTtlMs = process.env.DISCOVERY_CACHE_TTL_MS
   : modelRefreshIntervalMs();
 export function chatConcurrencyLimit() { return Math.min(10, Math.max(1, Number(process.env.FATE_CHAT_CONCURRENCY_PER_USER) || 2)); }
 export function chatMaxOutputBytes() { return Math.min(192 * 1024, Math.max(8 * 1024, Number(process.env.FATE_CHAT_MAX_OUTPUT_BYTES) || 48 * 1024)); }
+export function databaseFilePath(): string {
+  const explicit = process.env.FATE_DATABASE_PATH?.trim();
+  if (explicit) return explicit;
+  const dir = process.env.FATE_DATABASE_DIR?.trim() || process.env.FATE_DATA_DIR?.trim();
+  if (dir) return path.join(dir, "fate-ai.sqlite");
+  return path.join(process.cwd(), ".fate-ai", "fate-ai.sqlite");
+}
+
 export function streamCheckpointMs(){return Math.min(5_000,Math.max(250,Number(process.env.FATE_STREAM_CHECKPOINT_MS)||750));}

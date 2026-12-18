@@ -6,11 +6,12 @@ import path from "node:path";
 import test from "node:test";
 import type {Server} from "node:http";
 import {createApp} from "./app";
+import {databaseFilePath} from "./config";
 import {resetUnifiedModelCatalogCacheForTests} from "./model-catalog";
 import {providerOptions,routingAccounts} from "./model-routing";
 import {resetOpenRouterModelCacheForTests} from "./openrouter-models";
 import {SecurityStore,validateProviderBaseUrl} from "./security-store";
-import {cookieOptions} from "./security";
+import {configuredCorsOrigins,cookieOptions,trustProxySetting} from "./security";
 import {SqliteConversationRepository} from "./sqlite-conversations";
 
 interface Client{cookie:string;csrf:string;userId:string;workspaceId:string;request:(path:string,init?:RequestInit)=>Promise<Response>}
@@ -725,5 +726,45 @@ test("coding agent prioritizes strong coding models, fails over on invalid propo
     prevOllama === undefined ? delete process.env.OLLAMA_ENABLED : (process.env.OLLAMA_ENABLED = prevOllama);
     resetUnifiedModelCatalogCacheForTests();
     await rm(workspacesRoot, { recursive: true, force: true });
+  }
+});
+
+test("cloud deployment helpers resolve FATE_DATABASE_DIR, trust proxy, ALLOWED_ORIGINS, and SameSite/Secure cookies", () => {
+  const keys = [
+    "FATE_DATABASE_PATH", "FATE_DATABASE_DIR", "FATE_DATA_DIR",
+    "FATE_TRUST_PROXY", "NODE_ENV",
+    "FATE_CORS_ORIGIN", "ALLOWED_ORIGINS",
+    "FATE_COOKIE_SAMESITE", "FATE_COOKIE_SECURE",
+  ] as const;
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+
+  try {
+    for (const k of keys) delete process.env[k];
+    assert.equal(databaseFilePath(), path.join(process.cwd(), ".fate-ai", "fate-ai.sqlite"));
+
+    process.env.FATE_DATABASE_DIR = "/var/fate-data";
+    assert.equal(databaseFilePath(), path.join("/var/fate-data", "fate-ai.sqlite"));
+
+    process.env.FATE_DATABASE_PATH = "/custom/path/custom.sqlite";
+    assert.equal(databaseFilePath(), "/custom/path/custom.sqlite");
+
+    assert.equal(trustProxySetting(), false);
+    process.env.NODE_ENV = "production";
+    assert.equal(trustProxySetting(), 1);
+    process.env.FATE_TRUST_PROXY = "2";
+    assert.equal(trustProxySetting(), 2);
+
+    process.env.ALLOWED_ORIGINS = "https://fate-web.vercel.app, * , invalid-url";
+    assert.deepEqual(configuredCorsOrigins(), ["https://fate-web.vercel.app"]);
+
+    process.env.FATE_COOKIE_SECURE = "false";
+    assert.equal(cookieOptions().secure, false);
+    assert.equal(cookieOptions().sameSite, "strict");
+
+    process.env.FATE_COOKIE_SAMESITE = "none";
+    assert.equal(cookieOptions().sameSite, "none");
+    assert.equal(cookieOptions().secure, true);
+  } finally {
+    for (const k of keys) prev[k] === undefined ? delete process.env[k] : (process.env[k] = prev[k]);
   }
 });

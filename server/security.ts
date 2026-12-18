@@ -23,12 +23,30 @@ function isLoopbackHostHeader(hostHeader?: string): boolean {
 }
 
 export function configuredCorsOrigins(): string[] {
-  const raw = process.env.FATE_CORS_ORIGIN;
+  const raw = [process.env.FATE_CORS_ORIGIN, process.env.ALLOWED_ORIGINS].filter((value): value is string => Boolean(value?.trim())).join(",");
   if (!raw) return [];
-  return raw
-    .split(",")
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0 && item !== "*");
+  const origins: string[] = [];
+  for (const item of raw.split(",")) {
+    const trimmed = item.trim();
+    if (!trimmed || trimmed === "*") continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        origins.push(parsed.origin);
+      }
+    } catch { /* Ignore invalid origins */ }
+  }
+  return [...new Set(origins)];
+}
+
+export function trustProxySetting(): boolean | number | string {
+  const raw = process.env.FATE_TRUST_PROXY?.trim();
+  if (!raw) return process.env.NODE_ENV === "production" ? 1 : false;
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  const parsed = Number(raw);
+  if (Number.isInteger(parsed) && parsed >= 0) return parsed;
+  return raw;
 }
 
 export function isAllowedOrigin(origin: string, hostHeader?: string): { valid: boolean; allowed: boolean } {
@@ -71,8 +89,15 @@ function cookies(header?: string): Record<string, string> {
 }
 export function sessionToken(request: Request) { return cookies(request.headers.cookie)[sessionCookieName]; }
 export function cookieOptions() {
-  const secure = process.env.NODE_ENV === "production" || process.env.FATE_COOKIE_SECURE === "true";
-  return { httpOnly: true, sameSite: "strict" as const, secure, path: "/", maxAge: Math.max(60_000, Number(process.env.FATE_SESSION_TTL_HOURS || 168) * 3_600_000) };
+  const rawSameSite = (process.env.FATE_COOKIE_SAMESITE || "strict").trim().toLowerCase();
+  const sameSite: "strict" | "lax" | "none" = rawSameSite === "none" ? "none" : rawSameSite === "lax" ? "lax" : "strict";
+  const secureOverride = process.env.FATE_COOKIE_SECURE?.trim().toLowerCase();
+  const secure = sameSite === "none"
+    ? true
+    : secureOverride === "false"
+      ? false
+      : secureOverride === "true" || process.env.NODE_ENV === "production";
+  return { httpOnly: true, sameSite, secure, path: "/", maxAge: Math.max(60_000, Number(process.env.FATE_SESSION_TTL_HOURS || 168) * 3_600_000) };
 }
 export function clearCookieOptions() { const { maxAge: _maxAge, ...options } = cookieOptions(); return options; }
 export function equalSecret(left: string, right: string) { const a = Buffer.from(left), b = Buffer.from(right); return a.length === b.length && timingSafeEqual(a, b); }

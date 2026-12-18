@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { applySecurityMigrations } from "./security-migrations";
-import { defaultProviderBaseUrls, maskApiKey } from "./config";
+import { defaultProviderBaseUrls, maskApiKey, databaseFilePath } from "./config";
 import type { ProviderAccount,ProviderName,RateLimitHeadersSnapshot } from "./types";
 
 export type WorkspaceRole="owner"|"admin"|"member"|"viewer";
@@ -214,5 +214,5 @@ export class SecurityStore{
 }
 
 let singleton:SecurityStore|null=null;
-export function securityStore(){if(!singleton)singleton=new SecurityStore(process.env.FATE_DATABASE_PATH||path.join(process.cwd(),".fate-ai","fate-ai.sqlite"));return singleton;}
+export function securityStore(){if(!singleton)singleton=new SecurityStore(databaseFilePath());return singleton;}
 export function closeSecurityStore(){singleton?.close();singleton=null;}

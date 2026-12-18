@@ -17,7 +17,7 @@ import { compareChat, NoRouteError, routeChat, routeChatStream, StreamCancelledE
 import { encodeSse } from "./sse";
 import { conversationRepository } from "./sqlite-conversations";
 import type { ConversationRepository, PersistedMessage } from "./conversations";
-import { clearCookieOptions, configuredCorsOrigins, cookieOptions, isAllowedOrigin, rateLimit, requireAuth, requireCsrf,requireJson, sessionCookieName, sessionToken } from "./security";
+import { clearCookieOptions, configuredCorsOrigins, cookieOptions, isAllowedOrigin, rateLimit, requireAuth, requireCsrf,requireJson, sessionCookieName, sessionToken, trustProxySetting } from "./security";
 import { securityStore,SecurityStore } from "./security-store";
 import { executeProvider } from "./adapters";
 import { chatConcurrencyLimit, defaultProviderBaseUrls, loadProviderAccounts, streamCheckpointMs } from "./config";
@@ -69,8 +69,9 @@ export function createApp(dependencies: { conversations?: ConversationRepository
   const security = dependencies.security ?? (authEnabled?securityStore():new SecurityStore(":memory:"));
   syncBlockedPaidModelsStore(security);
   app.disable("x-powered-by");
+  app.set("trust proxy", trustProxySetting());
   app.use((request,response,next)=>{const requestId=request.header("x-request-id")?.slice(0,100)||randomUUID();response.locals.requestId=requestId;response.setHeader("x-request-id",requestId);const started=Date.now();response.once("finish",()=>{console.info(JSON.stringify({level:"info",event:"http_request",requestId,method:request.method,path:request.path,status:response.statusCode,durationMs:Date.now()-started}));});next();});
-  app.use(helmet({ crossOriginResourcePolicy: { policy: "same-origin" }, contentSecurityPolicy: { directives: { defaultSrc:["'self'"],scriptSrc:["'self'"],styleSrc:["'self'","'unsafe-inline'"],imgSrc:["'self'","data:"],connectSrc:["'self'"] } } }));
+  app.use(helmet({ crossOriginResourcePolicy: { policy: "same-origin" }, contentSecurityPolicy: { directives: { defaultSrc:["'self'"],scriptSrc:["'self'"],styleSrc:["'self'","'unsafe-inline'"],imgSrc:["'self'","data:"],connectSrc:["'self'", ...configuredCorsOrigins()] } } }));
   app.use((request,response,next)=>{
     const origin=request.header("origin");
     if(!origin){next();return;}
