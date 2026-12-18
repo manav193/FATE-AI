@@ -13,3 +13,7 @@ vite.config.d.ts
 .idea
 .fate-agent
 .fate-ai
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db

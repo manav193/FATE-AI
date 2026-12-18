@@ -6,7 +6,10 @@ export interface FilterableCatalogModel {
   capabilities: ModelCapability[];
   free: boolean;
   available: boolean;
-  contextLength?:number;
+  contextLength?: number;
+  provider?: string;
+  local?: boolean;
+  loaded?: boolean;
 }
 
 export type ModelPreset="fast-free"|"coding"|"deep-reasoning"|"multimodal"|"balanced";
@@ -14,6 +17,8 @@ export type ModelPreset="fast-free"|"coding"|"deep-reasoning"|"multimodal"|"bala
 export interface CatalogFilters {
   search: string;
   freeOnly: boolean;
+  localOnly?: boolean;
+  provider?: string;
   capability: ModelCapability | "all";
   limit?: number;
 }
@@ -33,11 +38,18 @@ export function isChatSelectable(model: FilterableCatalogModel) {
   return model.available && model.capabilities.includes("chat");
 }
 
+export function uniqueCatalogProviders(models: FilterableCatalogModel[]): string[] {
+  return [...new Set(models.map((model) => model.provider).filter((value): value is string => Boolean(value)))].sort();
+}
+
 export function filterCatalogModels<T extends FilterableCatalogModel>(models: T[], filters: CatalogFilters): T[] {
   const query = filters.search.trim().toLowerCase();
+  const providerFilter = filters.provider && filters.provider !== "all" ? filters.provider.toLowerCase() : "";
   return models.filter((model) => {
-    if (query && !`${model.name} ${model.id}`.toLowerCase().includes(query)) return false;
+    if (query && !`${model.name} ${model.id} ${model.provider ?? ""}`.toLowerCase().includes(query)) return false;
     if (filters.freeOnly && !model.free) return false;
+    if (filters.localOnly && !model.local) return false;
+    if (providerFilter && (model.provider ?? "").toLowerCase() !== providerFilter) return false;
     return filters.capability === "all" || model.capabilities.includes(filters.capability);
   }).slice(0, filters.limit ?? 150);
 }

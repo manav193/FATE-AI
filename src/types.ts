@@ -3,4 +3,5 @@ export type WorkspaceView =
   | "Compare models"
   | "Coding agent"
   | "Provider vault"
+  | "Limits & keys"
   | "Usage & cost";

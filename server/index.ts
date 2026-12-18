@@ -1,7 +1,10 @@
 import "dotenv/config";
 import { createApp } from "./app";
+import { loadExternalProvidersEnv } from "./config";
 import { closeConversationDatabase } from "./sqlite-conversations";
 import { closeSecurityStore, securityStore } from "./security-store";
+
+loadExternalProvidersEnv();
 
 const port = Number(process.env.PORT) || 4174;
 const host = process.env.HOST || (process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1");

@@ -73,6 +73,62 @@ export const securityMigrations:Migration[]=[
       SELECT workspace_id,daily_requests,monthly_requests,warning_percent,user_id,updated_at
       FROM usage_limits WHERE workspace_id IS NOT NULL AND EXISTS(SELECT 1 FROM workspace_members WHERE workspace_members.workspace_id=usage_limits.workspace_id AND workspace_members.user_id=usage_limits.user_id);
   `);}},
+  {version:6,up(database){
+    add(database,"provider_accounts","rpm_limit","INTEGER");
+    add(database,"provider_accounts","rpd_limit","INTEGER");
+    add(database,"provider_accounts","tpm_limit","INTEGER");
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS provider_key_limits(
+        key_id TEXT PRIMARY KEY,
+        workspace_id TEXT,
+        provider TEXT NOT NULL,
+        label TEXT NOT NULL,
+        masked_key TEXT NOT NULL,
+        rpm_limit INTEGER,
+        rpd_limit INTEGER,
+        tpm_limit INTEGER,
+        header_limit_requests INTEGER,
+        header_remaining_requests INTEGER,
+        header_reset_requests_at TEXT,
+        header_limit_tokens INTEGER,
+        header_remaining_tokens INTEGER,
+        header_reset_tokens_at TEXT,
+        retry_after_ms INTEGER,
+        cooldown_until TEXT,
+        cooldown_reason TEXT,
+        last_error TEXT,
+        last_error_status INTEGER,
+        last_error_at TEXT,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        live_limit REAL,
+        live_remaining REAL,
+        live_usage REAL,
+        live_usage_daily REAL,
+        live_is_free_tier INTEGER,
+        live_rate_limit_requests INTEGER,
+        live_rate_limit_interval TEXT,
+        live_fetched_at TEXT,
+        last_used_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS provider_key_usage_buckets(
+        key_id TEXT NOT NULL,
+        workspace_id TEXT,
+        bucket_type TEXT NOT NULL CHECK(bucket_type IN ('minute','day')),
+        bucket_key TEXT NOT NULL,
+        requests INTEGER NOT NULL DEFAULT 0,
+        successes INTEGER NOT NULL DEFAULT 0,
+        failures INTEGER NOT NULL DEFAULT 0,
+        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(key_id,bucket_type,bucket_key)
+      );
+      CREATE INDEX IF NOT EXISTS provider_key_limits_workspace_idx ON provider_key_limits(workspace_id,provider);
+      CREATE INDEX IF NOT EXISTS provider_key_buckets_lookup_idx ON provider_key_usage_buckets(workspace_id,bucket_type,bucket_key);
+    `);
+  }},
 ];
 
 export function applySecurityMigrations(database:DatabaseSync){database.exec("CREATE TABLE IF NOT EXISTS security_schema_migrations(version INTEGER PRIMARY KEY,applied_at TEXT NOT NULL)");const applied=new Set((database.prepare("SELECT version FROM security_schema_migrations").all() as Array<{version:number}>).map((row)=>row.version));for(const migration of securityMigrations){if(applied.has(migration.version))continue;database.exec("BEGIN IMMEDIATE");try{migration.up(database);database.prepare("INSERT INTO security_schema_migrations(version,applied_at) VALUES(?,?)").run(migration.version,new Date().toISOString());database.exec("COMMIT");}catch(error){database.exec("ROLLBACK");throw error;}}return securityMigrations.map((item)=>item.version);}

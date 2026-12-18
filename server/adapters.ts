@@ -1,15 +1,49 @@
-import type { ChatRequest, ProviderAccount, ProviderResult } from "./types";
+import type { ChatRequest, ProviderAccount, ProviderName, ProviderResult, RateLimitHeadersSnapshot } from "./types";
+import { defaultProviderBaseUrls } from "./config";
+import { extractRateLimitHeaders } from "./limits-tracker";
 import { parseSseStream } from "./sse";
 
-type Generated = { text: string; usage?: ProviderResult["usage"]; finishReason?: string };
+type Generated = { text: string; usage?: ProviderResult["usage"]; finishReason?: string; headers?: RateLimitHeadersSnapshot };
 function tokenCount(value: unknown) { return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined; }
 function finishReason(value: unknown) { return typeof value === "string" && value.length <= 100 ? value : undefined; }
+
+function isOpenAiCompatible(provider: ProviderName): boolean {
+  return provider === "openai"
+    || provider === "openrouter"
+    || provider === "groq"
+    || provider === "cerebras"
+    || provider === "mistral"
+    || provider === "cloudflare"
+    || provider === "nvidia"
+    || provider === "sambanova"
+    || provider === "ollama"
+    || provider === "openai-compatible";
+}
+
+function openAiChatUrl(account: ProviderAccount): string {
+  const base = (account.baseUrl || defaultProviderBaseUrls[account.provider] || "https://api.openai.com").replace(/\/+$/, "");
+  return base.endsWith("/v1") ? `${base}/chat/completions` : `${base}/v1/chat/completions`;
+}
+
+function openAiHeaders(account: ProviderAccount): Record<string, string> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (account.provider !== "ollama" || (account.apiKey && account.apiKey !== "ollama-local")) {
+    headers.authorization = "Bearer " + account.apiKey;
+  }
+  if (account.provider === "openrouter") {
+    headers["HTTP-Referer"] = "https://github.com/manav193/FATE-AI";
+    headers["X-Title"] = "FATE AI";
+  }
+  return headers;
+}
 
 class ProviderHttpError extends Error {
   constructor(
     message: string,
     readonly status: number,
     readonly retryable: boolean,
+    readonly headers?: RateLimitHeadersSnapshot,
+    readonly retryAfterMs?: number,
   ) {
     super(message);
   }
@@ -24,7 +58,7 @@ async function jsonResponse(response: Response): Promise<unknown> {
   }
 }
 
-function assertOk(response: Response, body: unknown): void {
+function assertOk(response: Response, body: unknown, capturedHeaders?: RateLimitHeadersSnapshot): void {
   if (response.ok) return;
   void body;
   const message = response.status === 401 || response.status === 403 ? "Provider credentials were rejected"
@@ -32,32 +66,30 @@ function assertOk(response: Response, body: unknown): void {
       : response.status === 429 ? "Provider rate limit reached"
         : response.status >= 500 ? "Provider service is unavailable"
           : `Provider request failed (HTTP ${response.status})`;
-  throw new ProviderHttpError(message, response.status, response.status === 408 || response.status === 409 || response.status === 429 || response.status >= 500);
+  throw new ProviderHttpError(
+    message,
+    response.status,
+    response.status === 408 || response.status === 409 || response.status === 429 || response.status >= 500,
+    capturedHeaders,
+    capturedHeaders?.retryAfterMs,
+  );
 }
 
 async function openAi(account: ProviderAccount, request: ChatRequest, signal: AbortSignal): Promise<Generated> {
-  const defaultBaseUrl = account.provider === "groq"
-    ? "https://api.groq.com/openai"
-    : account.provider === "openrouter"
-      ? "https://openrouter.ai/api"
-      : "https://api.openai.com";
-  const response = await fetch((account.baseUrl || defaultBaseUrl) + "/v1/chat/completions", {
+  const response = await fetch(openAiChatUrl(account), {
     method: "POST",
     signal,
-    headers: {
-      "content-type": "application/json",
-      authorization: "Bearer " + account.apiKey,
-      ...(account.provider === "openrouter" ? { "HTTP-Referer": "https://github.com/manav193/FATE-AI", "X-Title": "FATE AI" } : {}),
-    },
+    headers: openAiHeaders(account),
     body: JSON.stringify({ model: account.model, messages: request.messages, temperature: request.temperature ?? 0.7 }),
   });
+  const capturedHeaders = extractRateLimitHeaders(response.headers);
   const body = await jsonResponse(response);
-  assertOk(response, body);
+  assertOk(response, body, capturedHeaders);
   const text = (body as { choices?: Array<{ message?: { content?: string } }> }).choices?.[0]?.message?.content;
   if (!text) throw new Error("OpenAI response contained no text");
   const usage = (body as { usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown } }).usage;
   const finished=finishReason((body as {choices?:Array<{finish_reason?:unknown}>}).choices?.[0]?.finish_reason);
-  return { text, ...(usage ? { usage: { inputTokens: tokenCount(usage.prompt_tokens), outputTokens: tokenCount(usage.completion_tokens), totalTokens: tokenCount(usage.total_tokens) } } : {}),...(finished?{finishReason:finished}:{}) };
+  return { text, ...(usage ? { usage: { inputTokens: tokenCount(usage.prompt_tokens), outputTokens: tokenCount(usage.completion_tokens), totalTokens: tokenCount(usage.total_tokens) } } : {}),...(finished?{finishReason:finished}:{}), ...(capturedHeaders ? { headers: capturedHeaders } : {}) };
 }
 
 async function gemini(account: ProviderAccount, request: ChatRequest, signal: AbortSignal): Promise<Generated> {
@@ -77,13 +109,14 @@ async function gemini(account: ProviderAccount, request: ChatRequest, signal: Ab
       generationConfig: { temperature: request.temperature ?? 0.7 },
     }),
   });
+  const capturedHeaders = extractRateLimitHeaders(response.headers);
   const body = await jsonResponse(response);
-  assertOk(response, body);
+  assertOk(response, body, capturedHeaders);
   const text = (body as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> }).candidates?.[0]?.content?.parts?.map((part) => part.text || "").join("");
   if (!text) throw new Error("Gemini response contained no text");
   const usage = (body as { usageMetadata?: { promptTokenCount?: unknown; candidatesTokenCount?: unknown; totalTokenCount?: unknown } }).usageMetadata;
   const finished=finishReason((body as {candidates?:Array<{finishReason?:unknown}>}).candidates?.[0]?.finishReason);
-  return { text, ...(usage ? { usage: { inputTokens: tokenCount(usage.promptTokenCount), outputTokens: tokenCount(usage.candidatesTokenCount), totalTokens: tokenCount(usage.totalTokenCount) } } : {}),...(finished?{finishReason:finished}:{}) };
+  return { text, ...(usage ? { usage: { inputTokens: tokenCount(usage.promptTokenCount), outputTokens: tokenCount(usage.candidatesTokenCount), totalTokens: tokenCount(usage.totalTokenCount) } } : {}),...(finished?{finishReason:finished}:{}), ...(capturedHeaders ? { headers: capturedHeaders } : {}) };
 }
 
 async function anthropic(account: ProviderAccount, request: ChatRequest, signal: AbortSignal): Promise<Generated> {
@@ -99,14 +132,15 @@ async function anthropic(account: ProviderAccount, request: ChatRequest, signal:
     },
     body: JSON.stringify({ model: account.model, max_tokens: 4096, system: system || undefined, messages, temperature: request.temperature ?? 0.7 }),
   });
+  const capturedHeaders = extractRateLimitHeaders(response.headers);
   const body = await jsonResponse(response);
-  assertOk(response, body);
+  assertOk(response, body, capturedHeaders);
   const text = (body as { content?: Array<{ type?: string; text?: string }> }).content?.filter((part) => part.type === "text").map((part) => part.text || "").join("");
   if (!text) throw new Error("Anthropic response contained no text");
   const usage = (body as { usage?: { input_tokens?: unknown; output_tokens?: unknown } }).usage;
   const inputTokens = tokenCount(usage?.input_tokens), outputTokens = tokenCount(usage?.output_tokens);
   const finished=finishReason((body as {stop_reason?:unknown}).stop_reason);
-  return { text, ...(usage ? { usage: { inputTokens, outputTokens, ...(inputTokens !== undefined && outputTokens !== undefined ? { totalTokens: inputTokens + outputTokens } : {}) } } : {}),...(finished?{finishReason:finished}:{}) };
+  return { text, ...(usage ? { usage: { inputTokens, outputTokens, ...(inputTokens !== undefined && outputTokens !== undefined ? { totalTokens: inputTokens + outputTokens } : {}) } } : {}),...(finished?{finishReason:finished}:{}), ...(capturedHeaders ? { headers: capturedHeaders } : {}) };
 }
 
 export interface ProviderStreamCallbacks {
@@ -145,27 +179,28 @@ function geminiText(value: Record<string, unknown>): string {
   return parts.map((part) => part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : "").join("");
 }
 
-async function assertStreamingOk(response: Response) {
+async function assertStreamingOk(response: Response, capturedHeaders?: RateLimitHeadersSnapshot) {
   if (response.ok) return;
   const body = await jsonResponse(response);
-  assertOk(response, body);
+  assertOk(response, body, capturedHeaders);
 }
 
 async function streamOpenAi(account: ProviderAccount, request: ChatRequest, signal: AbortSignal, callbacks: ProviderStreamCallbacks): Promise<Generated> {
-  const defaultBaseUrl = account.provider === "groq" ? "https://api.groq.com/openai" : account.provider === "openrouter" ? "https://openrouter.ai/api" : "https://api.openai.com";
-  const response = await fetch((account.baseUrl || defaultBaseUrl) + "/v1/chat/completions", {
+  const omitStreamOptions = account.provider === "groq" || account.provider === "mistral" || account.provider === "cloudflare";
+  const response = await fetch(openAiChatUrl(account), {
     method: "POST", signal,
-    headers: { "content-type": "application/json", authorization: "Bearer " + account.apiKey, ...(account.provider === "openrouter" ? { "HTTP-Referer": "https://github.com/manav193/FATE-AI", "X-Title": "FATE AI" } : {}) },
-    body: JSON.stringify({ model: account.model, messages: request.messages, temperature: request.temperature ?? 0.7, stream: true, ...(account.provider === "groq" ? {} : { stream_options: { include_usage: true } }) }),
+    headers: openAiHeaders(account),
+    body: JSON.stringify({ model: account.model, messages: request.messages, temperature: request.temperature ?? 0.7, stream: true, ...(omitStreamOptions ? {} : { stream_options: { include_usage: true } }) }),
   });
-  await assertStreamingOk(response);
+  const capturedHeaders = extractRateLimitHeaders(response.headers);
+  await assertStreamingOk(response, capturedHeaders);
   callbacks.onReady();
   if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
     const body = await jsonResponse(response) as Record<string, unknown>;
     const error = chunkError(body); if (error) throw new Error(error);
     const text = openAiText(body, true); if (!text) throw new Error(`${account.provider} response contained no text`);
     const rawUsage=body.usage as {prompt_tokens?:unknown;completion_tokens?:unknown;total_tokens?:unknown}|undefined;
-    const finished=finishReason((body as {choices?:Array<{finish_reason?:unknown}>}).choices?.[0]?.finish_reason);callbacks.onToken(text); return {text,...(rawUsage?{usage:{inputTokens:tokenCount(rawUsage.prompt_tokens),outputTokens:tokenCount(rawUsage.completion_tokens),totalTokens:tokenCount(rawUsage.total_tokens)}}:{}),...(finished?{finishReason:finished}:{})};
+    const finished=finishReason((body as {choices?:Array<{finish_reason?:unknown}>}).choices?.[0]?.finish_reason);callbacks.onToken(text); return {text,...(rawUsage?{usage:{inputTokens:tokenCount(rawUsage.prompt_tokens),outputTokens:tokenCount(rawUsage.completion_tokens),totalTokens:tokenCount(rawUsage.total_tokens)}}:{}),...(finished?{finishReason:finished}:{}),...(capturedHeaders?{headers:capturedHeaders}:{})};
   }
   let text = "";
   let completed = false;
@@ -180,7 +215,7 @@ async function streamOpenAi(account: ProviderAccount, request: ChatRequest, sign
   }
   if (!text) throw new Error(`${account.provider} stream ended before returning text`);
   if (!completed) throw new Error(`${account.provider} stream disconnected before completion`);
-  return {text,...(usage?{usage}:{}),...(finished?{finishReason:finished}:{})};
+  return {text,...(usage?{usage}:{}),...(finished?{finishReason:finished}:{}),...(capturedHeaders?{headers:capturedHeaders}:{})};
 }
 
 async function streamGemini(account: ProviderAccount, request: ChatRequest, signal: AbortSignal, callbacks: ProviderStreamCallbacks): Promise<Generated> {
@@ -188,13 +223,14 @@ async function streamGemini(account: ProviderAccount, request: ChatRequest, sign
   const contents = request.messages.filter((message) => message.role !== "system").map((message) => ({ role: message.role === "assistant" ? "model" : "user", parts: [{ text: message.content }] }));
   const url = (account.baseUrl || "https://generativelanguage.googleapis.com") + "/v1beta/models/" + encodeURIComponent(account.model) + ":streamGenerateContent?alt=sse";
   const response = await fetch(url, { method: "POST", signal, headers: { "content-type": "application/json", "x-goog-api-key": account.apiKey }, body: JSON.stringify({ contents, ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}), generationConfig: { temperature: request.temperature ?? 0.7 } }) });
-  await assertStreamingOk(response);
+  const capturedHeaders = extractRateLimitHeaders(response.headers);
+  await assertStreamingOk(response, capturedHeaders);
   callbacks.onReady();
   if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
     const body = await jsonResponse(response) as Record<string, unknown>;
     const error = chunkError(body); if (error) throw new Error(error);
     const text = geminiText(body); if (!text) throw new Error("Gemini response contained no text");
-    const rawUsage=body.usageMetadata as {promptTokenCount?:unknown;candidatesTokenCount?:unknown;totalTokenCount?:unknown}|undefined;const candidates=Array.isArray(body.candidates)?body.candidates:[];const finished=finishReason(candidates[0]&&typeof candidates[0]==="object"?(candidates[0] as {finishReason?:unknown}).finishReason:undefined);callbacks.onToken(text); return {text,...(rawUsage?{usage:{inputTokens:tokenCount(rawUsage.promptTokenCount),outputTokens:tokenCount(rawUsage.candidatesTokenCount),totalTokens:tokenCount(rawUsage.totalTokenCount)}}:{}),...(finished?{finishReason:finished}:{})};
+    const rawUsage=body.usageMetadata as {promptTokenCount?:unknown;candidatesTokenCount?:unknown;totalTokenCount?:unknown}|undefined;const candidates=Array.isArray(body.candidates)?body.candidates:[];const finished=finishReason(candidates[0]&&typeof candidates[0]==="object"?(candidates[0] as {finishReason?:unknown}).finishReason:undefined);callbacks.onToken(text); return {text,...(rawUsage?{usage:{inputTokens:tokenCount(rawUsage.promptTokenCount),outputTokens:tokenCount(rawUsage.candidatesTokenCount),totalTokens:tokenCount(rawUsage.totalTokenCount)}}:{}),...(finished?{finishReason:finished}:{}),...(capturedHeaders?{headers:capturedHeaders}:{})};
   }
   let text = "";
   let usage:ProviderResult["usage"];
@@ -206,7 +242,7 @@ async function streamGemini(account: ProviderAccount, request: ChatRequest, sign
     const token = geminiText(value); if (token) { text += token; callbacks.onToken(token); }
   }
   if (!text) throw new Error("Gemini stream ended before returning text");
-  return {text,...(usage?{usage}:{}),...(finished?{finishReason:finished}:{})};
+  return {text,...(usage?{usage}:{}),...(finished?{finishReason:finished}:{}),...(capturedHeaders?{headers:capturedHeaders}:{})};
 }
 
 async function streamAnthropic(account: ProviderAccount, request: ChatRequest, signal: AbortSignal, callbacks: ProviderStreamCallbacks): Promise<Generated> {
@@ -217,14 +253,15 @@ async function streamAnthropic(account: ProviderAccount, request: ChatRequest, s
     headers: { "content-type": "application/json", "x-api-key": account.apiKey, "anthropic-version": "2023-06-01" },
     body: JSON.stringify({ model: account.model, max_tokens: 4096, system: system || undefined, messages, temperature: request.temperature ?? 0.7, stream: true }),
   });
-  await assertStreamingOk(response);
+  const capturedHeaders = extractRateLimitHeaders(response.headers);
+  await assertStreamingOk(response, capturedHeaders);
   callbacks.onReady();
   if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
     const body = await jsonResponse(response) as Record<string, unknown>;
     const error = chunkError(body); if (error) throw new Error(error);
     const content = Array.isArray(body.content) ? body.content : [];
     const text = content.map((part) => part && typeof part === "object" && (part as { type?: unknown }).type === "text" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : "").join("");
-    if (!text) throw new Error("Anthropic response contained no text");const rawUsage=body.usage as {input_tokens?:unknown;output_tokens?:unknown}|undefined;const inputTokens=tokenCount(rawUsage?.input_tokens),outputTokens=tokenCount(rawUsage?.output_tokens),finished=finishReason(body.stop_reason);callbacks.onToken(text); return {text,...(rawUsage?{usage:{inputTokens,outputTokens,...(inputTokens!==undefined&&outputTokens!==undefined?{totalTokens:inputTokens+outputTokens}:{})}}:{}),...(finished?{finishReason:finished}:{})};
+    if (!text) throw new Error("Anthropic response contained no text");const rawUsage=body.usage as {input_tokens?:unknown;output_tokens?:unknown}|undefined;const inputTokens=tokenCount(rawUsage?.input_tokens),outputTokens=tokenCount(rawUsage?.output_tokens),finished=finishReason(body.stop_reason);callbacks.onToken(text); return {text,...(rawUsage?{usage:{inputTokens,outputTokens,...(inputTokens!==undefined&&outputTokens!==undefined?{totalTokens:inputTokens+outputTokens}:{})}}:{}),...(finished?{finishReason:finished}:{}),...(capturedHeaders?{headers:capturedHeaders}:{})};
   }
   let text = "";
   let completed = false;
@@ -243,11 +280,11 @@ async function streamAnthropic(account: ProviderAccount, request: ChatRequest, s
   if (!text) throw new Error("Anthropic stream ended before returning text");
   if (!completed) throw new Error("Anthropic stream disconnected before completion");
   const usage=inputTokens!==undefined||outputTokens!==undefined?{inputTokens,outputTokens,...(inputTokens!==undefined&&outputTokens!==undefined?{totalTokens:inputTokens+outputTokens}:{})}:undefined;
-  return {text,...(usage?{usage}:{}),...(finished?{finishReason:finished}:{})};
+  return {text,...(usage?{usage}:{}),...(finished?{finishReason:finished}:{}),...(capturedHeaders?{headers:capturedHeaders}:{})};
 }
 
 export async function executeProviderStream(account: ProviderAccount, request: ChatRequest, signal: AbortSignal, callbacks: ProviderStreamCallbacks): Promise<ProviderResult> {
-  const generated = account.provider === "openai" || account.provider === "openrouter" || account.provider === "groq"
+  const generated = isOpenAiCompatible(account.provider)
     ? await streamOpenAi(account, request, signal, callbacks)
     : account.provider === "gemini"
       ? await streamGemini(account, request, signal, callbacks)
@@ -257,7 +294,7 @@ export async function executeProviderStream(account: ProviderAccount, request: C
 
 export async function executeProvider(account: ProviderAccount, request: ChatRequest, signal: AbortSignal): Promise<ProviderResult> {
   const generated =
-    account.provider === "openai" || account.provider === "openrouter" || account.provider === "groq"
+    isOpenAiCompatible(account.provider)
       ? await openAi(account, request, signal)
       : account.provider === "gemini"
         ? await gemini(account, request, signal)
@@ -266,9 +303,21 @@ export async function executeProvider(account: ProviderAccount, request: ChatReq
   return { ...generated, provider: account.provider, accountId: account.id, model: account.model };
 }
 
-export function classifyProviderError(error: unknown): { retryable: boolean; status?: number; reason: string } {
-  if (error instanceof ProviderHttpError) return { retryable: error.retryable, status: error.status, reason: error.message };
+export function classifyProviderError(error: unknown): { retryable: boolean; status?: number; reason: string; retryAfterMs?: number; headers?: RateLimitHeadersSnapshot } {
+  if (error instanceof ProviderHttpError) {
+    return {
+      retryable: error.retryable,
+      status: error.status,
+      reason: error.message,
+      ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
+      ...(error.headers ? { headers: error.headers } : {}),
+    };
+  }
   if (error instanceof DOMException && error.name === "AbortError") return { retryable: true, reason: "Provider request timed out" };
-  const message=error instanceof Error?error.message:"";const safe=/^(?:OpenAI|openai|openrouter|groq|Gemini|Anthropic|Provider) (?:response|stream|request|reported)/.test(message)?message.slice(0,200):"Provider request failed";
+  const message = error instanceof Error ? error.message : "";
+  if (error instanceof TypeError || /fetch failed|ECONNREFUSED|ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN/i.test(message)) {
+    return { retryable: true, reason: "Provider connection failed (offline or unreachable)" };
+  }
+  const safe = /^(?:OpenAI|openai|openrouter|groq|cerebras|mistral|cloudflare|nvidia|sambanova|ollama|openai-compatible|Gemini|Anthropic|Provider) (?:response|stream|request|reported)/.test(message) ? message.slice(0, 200) : "Provider request failed";
   return { retryable: true, reason: safe };
 }

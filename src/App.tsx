@@ -1,19 +1,60 @@
 import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, Archive, ArrowUp, BarChart3, Check, ChevronDown, Clipboard, Code2, Command,
-  Building2,Download, GitBranch, KeyRound, Menu, MessageSquareText, MoreHorizontal, Plus,
-  Search, Settings2, ShieldCheck, Sparkles, SplitSquareVertical, Trash2, X, Zap,
+  Activity, AlertTriangle, Archive, ArrowUp, BarChart3, Check, ChevronDown, Clipboard, Clock, Code2, Command,
+  Building2, Cpu, Download, Gauge, GitBranch, KeyRound, Menu, MessageSquareText, MoreHorizontal, Plus,
+  RotateCcw, Search, Settings2, ShieldCheck, Sparkles, SplitSquareVertical, Trash2, X, Zap,
 } from "lucide-react";
 import type { WorkspaceView } from "./types";
 import { commandActuallyPassed, taskAfterSubmission, terminalCommandStates } from "./agent-state";
-import { filterCatalogModels, modelsForPreset, type ModelCapability, type ModelPreset } from "./model-catalog";
+import { filterCatalogModels, modelsForPreset, uniqueCatalogProviders, type ModelCapability, type ModelPreset } from "./model-catalog";
 import { consumeChatSse, finalStreamText } from "./chat-stream";
 import { archiveConversation,conversationTitle, createConversation as createStoredConversation, deleteAllConversations, deleteConversation as deleteStoredConversation,exportConversation,exportWorkspace, importLegacyConversations, listConversations, loadConversation, normalizeLegacyConversations, persistenceFailure, renameConversation as renameStoredConversation, saveConversation, searchConversations, type StoredConversation, type StoredMessage, type StoredRoute } from "./conversations-api";
 import { apiFetch, authenticate,changePassword,createWorkspace, currentSession,deleteAccount,listSessions,listWorkspaces, logout,logoutAll,revokeSession,switchWorkspace,type ActiveSession,type AuthWorkspace,type SessionState } from "./auth-api";
 
-interface RuntimeProvider { id: string; provider: string; model: string; priority: number; enabled: boolean; capabilities?: ModelCapability[]; contextLength?: number; pricingLabel?: string; free?: boolean; available?: boolean }
-interface CatalogModel { id: string; name: string; description: string; provider:string;capabilities: ModelCapability[]; contextLength: number;inputModalities:string[];outputModalities:string[];supportedParameters:string[];pricingLabel: string; free: boolean; available: boolean; expirationDate: string | null; source: string }
+interface RuntimeProvider { id: string; keyId?: string; label?: string; provider: string; model: string; priority: number; enabled: boolean; local?: boolean; capabilities?: ModelCapability[]; contextLength?: number; pricingLabel?: string; free?: boolean; available?: boolean }
+interface CatalogModel { id: string; modelId?: string; routeId?: string; name: string; description: string; provider: string; vendor?: string; capabilities: ModelCapability[]; contextLength: number; inputModalities: string[]; outputModalities: string[]; supportedParameters: string[]; pricingLabel: string; free: boolean; local?: boolean; loaded?: boolean; available: boolean; configuredKeyCount?: number; expirationDate?: string | null; source: string }
+interface ProviderDiscoveryStatus { provider: string; status: "online" | "offline" | "unconfigured" | "degraded"; modelCount: number; loadedModels?: string[]; message?: string; fetchedAt: string | null }
+interface UnifiedModelCatalog { models: CatalogModel[]; providers: ProviderDiscoveryStatus[]; fetchedAt: string | null; stale: boolean; error?: string }
 interface ModelCatalog { models: CatalogModel[]; fetchedAt: string | null; expiresAt: string | null; stale: boolean; source: string; error?: string }
+interface RateLimitHeadersSnapshot { limitRequests?: number; remainingRequests?: number; resetRequestsAt?: string; limitTokens?: number; remainingTokens?: number; resetTokensAt?: string; retryAfterMs?: number; rawRetryAfter?: string; capturedAt: string }
+interface KeyLimitStatus {
+  keyId: string;
+  label: string;
+  provider: string;
+  maskedKey: string;
+  source: "env" | "vault" | "local";
+  models: string[];
+  quotaSource: "local_unlimited" | "provider_live" | "estimated_header_tracked";
+  quotaLabel: string;
+  quotaNote?: string | null;
+  status: "unlimited" | "offline" | "healthy" | "cooldown" | "error";
+  rpmUsed: number;
+  rpmLimit: number | null;
+  rpdUsed: number;
+  rpdLimit: number | null;
+  tpmLimit: number | null;
+  estimatedRemainingRpm: number | null;
+  estimatedRemainingRpd: number | null;
+  estimatedRemainingTokens: number | null;
+  promptTokensToday: number;
+  completionTokensToday: number;
+  totalTokensToday: number;
+  headers: RateLimitHeadersSnapshot | null;
+  liveInfo: { limit: number | null; remaining: number | null; usage: number | null; usageDaily: number | null; isFreeTier: boolean | null; rateLimitRequests: number | null; rateLimitInterval: string | null; fetchedAt: string } | null;
+  cooldownUntil: string | null;
+  cooldownRemainingMs: number;
+  cooldownReason: string | null;
+  lastError: string | null;
+  lastErrorStatus: number | null;
+  lastErrorAt: string | null;
+  lastUsedAt: string | null;
+}
+interface LimitsSnapshot {
+  generatedAt: string;
+  utcDate: string;
+  keys: KeyLimitStatus[];
+  summary: { totalKeys: number; healthyKeys: number; cooldownKeys: number; errorKeys: number; offlineKeys: number; unlimitedKeys: number; requestsToday: number; promptTokensToday: number; completionTokensToday: number; totalTokensToday: number };
+}
 type RuntimeRoute = StoredRoute;
 type ChatMessage = StoredMessage;
 type Conversation = StoredConversation;
@@ -23,14 +64,28 @@ interface AgentProposal { id: string; summary: string; status: "pending" | "appl
 interface GitStatus { isRepository: boolean; branch: string | null; dirty: boolean; changes: string[]; dedicatedAgentBranch: boolean }
 interface AgentResult { proposal: AgentProposal; output?: string; repository: string; filesScanned: string[]; mode: string; route: RuntimeRoute; git: GitStatus }
 interface AgentCommand { id: string; command: string; state: "pending_approval" | "running" | "succeeded" | "failed" | "cancelled" | "timed_out"; output: string; truncated: boolean; exitCode?: number | null }
-interface VaultAccount {id:string;provider:string;label:string;maskedKey:string;model:string;priority:number;enabled:boolean;baseUrl?:string;health:"unknown"|"healthy"|"unhealthy";healthMessage?:string;testedAt?:string;modelRoutes:Array<{id:string;modelId:string;priority:number;enabled:boolean}>}
+interface VaultAccount {id:string;provider:string;label:string;maskedKey:string;model:string;priority:number;enabled:boolean;baseUrl?:string;rpmLimit?:number|null;rpdLimit?:number|null;tpmLimit?:number|null;health:"unknown"|"healthy"|"unhealthy";healthMessage?:string;testedAt?:string;modelRoutes:Array<{id:string;modelId:string;priority:number;enabled:boolean}>}
 
 const STORAGE_KEY = "fate-ai-conversations-v1";
 const SELECTED_CONVERSATION_KEY="fate-ai-selected-conversation-v1",MIGRATION_SKIPPED_KEY="fate-ai-migration-skipped-v1",MIGRATION_ID_KEY="fate-ai-migration-id-v1";
-const ACCENTS: Record<string, string> = { openai: "#53d39d", openrouter: "#8b6cff", groq: "#f28b55", gemini: "#55a7f3", anthropic: "#d49a62" };
+const ACCENTS: Record<string, string> = {
+  openai: "#53d39d",
+  openrouter: "#8b6cff",
+  groq: "#f28b55",
+  gemini: "#55a7f3",
+  anthropic: "#d49a62",
+  cerebras: "#e879f9",
+  mistral: "#f59e0b",
+  cloudflare: "#f97316",
+  nvidia: "#76b900",
+  sambanova: "#ec4899",
+  ollama: "#4adce8",
+  "openai-compatible": "#94a3b8",
+};
+const VAULT_PROVIDERS = ["openrouter", "gemini", "groq", "cloudflare", "nvidia", "sambanova", "cerebras", "mistral", "openai", "anthropic", "ollama", "openai-compatible"] as const;
 const navGroups: { label: string; items: { name: WorkspaceView; icon: typeof MessageSquareText }[] }[] = [
   { label: "Workspace", items: [{ name: "Chat", icon: MessageSquareText }, { name: "Compare models", icon: SplitSquareVertical }, { name: "Coding agent", icon: Code2 }] },
-  { label: "Manage", items: [{ name: "Provider vault", icon: KeyRound }, { name: "Usage & cost", icon: BarChart3 }] },
+  { label: "Manage", items: [{ name: "Provider vault", icon: KeyRound }, { name: "Limits & keys", icon: Gauge }, { name: "Usage & cost", icon: BarChart3 }] },
 ];
 
 function uid() { return crypto.randomUUID(); }
@@ -64,32 +119,37 @@ function formatContext(tokens: number) {
 
 function Topbar({ title, providers, preferredAccountId, onRouteChange, onMenu, onSearch, onSettings }: { title: string; providers: RuntimeProvider[]; preferredAccountId: string; onRouteChange: (id: string) => void; onMenu: () => void; onSearch: () => void; onSettings: () => void }) {
   const [catalogOpen, setCatalogOpen] = useState(false);
-  const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
+  const [catalog, setCatalog] = useState<UnifiedModelCatalog | null>(null);
   const [catalogError, setCatalogError] = useState("");
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [modelSearch, setModelSearch] = useState("");
   const [freeOnly, setFreeOnly] = useState(false);
+  const [localOnly, setLocalOnly] = useState(false);
+  const [providerFilter, setProviderFilter] = useState("all");
   const [capability, setCapability] = useState<ModelCapability | "all">("chat");
   const selected = providers.find((provider) => provider.id === preferredAccountId);
   async function loadCatalog(refresh = false) {
     setCatalogLoading(true); setCatalogError("");
     try {
-      const response = await apiFetch(refresh ? "/api/openrouter/models/refresh" : "/api/openrouter/models", { method: refresh ? "POST" : "GET" });
-      const body = await response.json() as ModelCatalog & { error?: string };
+      const response = await apiFetch(refresh ? "/api/models/refresh" : "/api/models", { method: refresh ? "POST" : "GET" });
+      const body = await response.json() as UnifiedModelCatalog;
       if (!response.ok && !body.models?.length) throw new Error(body.error || "Model discovery failed");
       setCatalog(body); if (body.error) setCatalogError(body.error);
     } catch (reason) { setCatalogError(reason instanceof Error ? reason.message : "Model discovery failed"); }
     finally { setCatalogLoading(false); }
   }
   useEffect(() => { if (catalogOpen && !catalog && !catalogLoading) void loadCatalog(); }, [catalogOpen]);
-  const visibleModels = useMemo(() => filterCatalogModels(catalog?.models ?? [], { search: modelSearch, freeOnly, capability }), [catalog, modelSearch, freeOnly, capability]);
-  const selectedLabel = preferredAccountId ? selected?.model ?? preferredAccountId.replace("openrouter-model:", "") : "Auto failover";
-  return <><header className="topbar"><button className="menu-button" aria-label="Open navigation" onClick={onMenu}><Menu size={20} /></button><div><h1>{title}</h1><p>Official APIs · automatic failover · local-first history</p></div><div className="top-actions"><button className="command-search" onClick={onSearch}><Search size={15} /><span>Search chats</span><kbd>Ctrl /</kbd></button><button className="router-chip catalog-trigger" onClick={() => setCatalogOpen(true)}><span className={providers.length ? "" : "offline-dot"} /><b>{selectedLabel}</b><ChevronDown size={14} /></button><button className="icon-button" aria-label="Settings" onClick={onSettings}><Settings2 size={18} /></button></div></header>{catalogOpen && <div className="modal-backdrop model-backdrop" onMouseDown={() => setCatalogOpen(false)}><section className="model-catalog" onMouseDown={(event) => event.stopPropagation()}><header><div><span className="eyebrow">OPENROUTER CATALOG</span><h2>Choose a model route</h2><p>Only chat-compatible models can be selected. Specialized models remain visible for classification.</p></div><button className="icon-button" aria-label="Close model catalog" onClick={() => setCatalogOpen(false)}><X size={18} /></button></header><div className="catalog-toolbar"><label><Search size={14} /><input value={modelSearch} onChange={(event) => setModelSearch(event.target.value)} placeholder="Search model or provider…" aria-label="Search OpenRouter models" /></label><button className={freeOnly ? "filter-toggle active" : "filter-toggle"} onClick={() => setFreeOnly((value) => !value)}>Free only</button><button className="secondary-button" disabled={catalogLoading} onClick={() => void loadCatalog(true)}>{catalogLoading ? <Activity className="spin" size={14} /> : <Activity size={14} />} Refresh</button></div><div className="capability-filters">{(["all", "chat", "coding", "reasoning", "vision", "embedding", "reranking", "moderation", "image-generation"] as const).map((value) => <button key={value} className={capability === value ? "active" : ""} onClick={() => setCapability(value)}>{value}</button>)}</div><div className="catalog-summary"><span>{visibleModels.length}{(catalog?.models.length ?? 0) > 150 ? "+" : ""} shown · {catalog?.models.length ?? 0} discovered</span><span>{catalog?.stale ? "Stale fallback metadata" : catalog?.fetchedAt ? `Cached ${new Date(catalog.fetchedAt).toLocaleTimeString()}` : "Loading catalog"}</span></div>{catalogError && <p className="catalog-error">{catalogError}</p>}<div className="model-list"><button className={!preferredAccountId ? "model-option selected" : "model-option"} onClick={() => { onRouteChange(""); setCatalogOpen(false); }}><strong>Auto failover</strong><span>Configured routes in priority order</span></button>{providers.filter((provider) => provider.provider !== "openrouter").map((provider) => <button className={preferredAccountId === provider.id ? "model-option selected" : "model-option"} key={provider.id} onClick={() => { onRouteChange(provider.id); setCatalogOpen(false); }}><strong>{provider.provider.toUpperCase()} · {provider.model}</strong><span>Configured provider · fallback remains enabled</span></button>)}{visibleModels.map((model) => { const selectable = model.available && model.capabilities.includes("chat"); const routeId = `openrouter-model:${model.id}`; return <button className={preferredAccountId === routeId ? "model-option selected" : "model-option"} disabled={!selectable} key={model.id} onClick={() => { onRouteChange(routeId); setCatalogOpen(false); }}><div><strong>{model.name}</strong><small>{model.id}</small></div><div className="model-labels"><span>{formatContext(model.contextLength)}</span><span>{model.pricingLabel}</span>{model.capabilities.map((item) => <i key={item}>{item}</i>)}{!model.available && <i className="unavailable">Unavailable</i>}</div></button>; })}{!catalogLoading && !visibleModels.length && <div className="catalog-empty">No models match these filters.</div>}</div></section></div>}</>;
+  const availableProviders = useMemo(() => uniqueCatalogProviders(catalog?.models ?? []), [catalog]);
+  const visibleModels = useMemo(() => filterCatalogModels(catalog?.models ?? [], { search: modelSearch, freeOnly, localOnly, provider: providerFilter, capability }), [catalog, modelSearch, freeOnly, localOnly, providerFilter, capability]);
+  const selectedLabel = preferredAccountId
+    ? selected?.model ?? preferredAccountId.replace(/^openrouter-model:/, "").replace(/^discover:[^:]+:/, "")
+    : "Auto failover";
+  return <><header className="topbar"><button className="menu-button" aria-label="Open navigation" onClick={onMenu}><Menu size={20} /></button><div className="topbar-heading"><h1>{title}</h1><p>Official APIs · automatic failover · local-first history</p></div><div className="top-actions"><button className="command-search" onClick={onSearch}><Search size={15} /><span>Search chats</span><kbd>Ctrl /</kbd></button><button className="router-chip catalog-trigger" onClick={() => setCatalogOpen(true)}><span className={providers.length ? "" : "offline-dot"} /><b>{selectedLabel}</b><ChevronDown size={14} /></button><button className="icon-button" aria-label="Settings" onClick={onSettings}><Settings2 size={18} /></button></div></header>{catalogOpen && <div className="modal-backdrop model-backdrop" onMouseDown={() => setCatalogOpen(false)}><section className="model-catalog" onMouseDown={(event) => event.stopPropagation()}><header><div><span className="eyebrow">UNIFIED MODEL CATALOG</span><h2>Choose a model route</h2><p>Discovered across OpenRouter, Gemini, OpenAI-compatible providers, and local Ollama.</p></div><button className="icon-button" aria-label="Close model catalog" onClick={() => setCatalogOpen(false)}><X size={18} /></button></header><div className="catalog-toolbar"><label><Search size={14} /><input value={modelSearch} onChange={(event) => setModelSearch(event.target.value)} placeholder="Search model, ID, or provider…" aria-label="Search unified models" /></label><button className={freeOnly ? "filter-toggle active" : "filter-toggle"} onClick={() => setFreeOnly((value) => !value)}>Free only</button><button className={localOnly ? "filter-toggle active" : "filter-toggle"} onClick={() => setLocalOnly((value) => !value)}>Local</button><select className="catalog-provider-select" aria-label="Filter by provider" value={providerFilter} onChange={(event) => setProviderFilter(event.target.value)}><option value="all">All providers</option>{availableProviders.map((provider) => <option key={provider} value={provider}>{provider}</option>)}</select><button className="secondary-button" disabled={catalogLoading} onClick={() => void loadCatalog(true)}>{catalogLoading ? <Activity className="spin" size={14} /> : <Activity size={14} />} Refresh</button></div><div className="capability-filters">{(["all", "chat", "coding", "reasoning", "vision", "embedding", "reranking", "moderation", "image-generation"] as const).map((value) => <button key={value} className={capability === value ? "active" : ""} onClick={() => setCapability(value)}>{value}</button>)}</div>{catalog?.providers?.length ? <div className="provider-status-strip">{catalog.providers.map((item) => <span className={`provider-pill ${item.status}`} key={item.provider} title={item.message || item.status}><i className={`status-dot ${item.status === "online" ? "healthy" : item.status === "degraded" ? "degraded" : "offline"}`} />{item.provider} · {item.status === "offline" ? "Offline" : `${item.modelCount}`}</span>)}</div> : null}<div className="catalog-summary"><span>{visibleModels.length}{(catalog?.models.length ?? 0) > 150 ? "+" : ""} shown · {catalog?.models.length ?? 0} discovered</span><span>{catalog?.stale ? "Stale fallback metadata" : catalog?.fetchedAt ? `Cached ${new Date(catalog.fetchedAt).toLocaleTimeString()}` : "Loading catalog"}</span></div>{catalogError && <p className="catalog-error">{catalogError}</p>}<div className="model-list"><button className={!preferredAccountId ? "model-option selected" : "model-option"} onClick={() => { onRouteChange(""); setCatalogOpen(false); }}><strong>Auto failover</strong><span>Least-used healthy key rotation across priority routes</span></button>{providers.filter((provider) => provider.provider !== "openrouter").map((provider) => <button className={preferredAccountId === provider.id ? "model-option selected" : "model-option"} key={provider.id} onClick={() => { onRouteChange(provider.id); setCatalogOpen(false); }}><strong>{provider.provider.toUpperCase()} · {provider.model}</strong><span>{provider.label ? `${provider.label} · ` : ""}Configured route · fallback enabled</span></button>)}{visibleModels.map((model) => { const selectable = model.available && model.capabilities.includes("chat"); const routeId = model.routeId || `openrouter-model:${model.id}`; return <button className={preferredAccountId === routeId ? "model-option selected" : "model-option"} disabled={!selectable} key={model.id} onClick={() => { onRouteChange(routeId); setCatalogOpen(false); }}><div><strong>{model.name}</strong><small>{model.provider.toUpperCase()} · {model.modelId || model.id}</small></div><div className="model-labels">{model.local && <i className="local-badge">Local</i>}{model.loaded && <i className="loaded-badge">Loaded</i>}{model.contextLength > 0 && <span>{formatContext(model.contextLength)}</span>}<span>{model.pricingLabel}</span>{model.capabilities.map((item) => <i key={item}>{item}</i>)}{!model.available && <i className="unavailable">Unavailable</i>}</div></button>; })}{!catalogLoading && !visibleModels.length && <div className="catalog-empty">No models match these filters.</div>}</div></section></div>}</>;
 }
 
 function MessageContent({text}:{text:string}){const blocks=text.split(/(```[\s\S]*?```)/g).filter(Boolean);return <div className="message-content">{blocks.map((block,index)=>{if(!block.startsWith("```"))return <span key={index}>{block}</span>;const inner=block.slice(3,-3),newline=inner.indexOf("\n"),language=newline>=0?inner.slice(0,newline).trim():"",code=newline>=0?inner.slice(newline+1):inner;return <pre key={index}><code data-language={language||undefined}>{code}</code></pre>;})}</div>}
 
-function ChatView({ conversation, providers, preferredAccountId, onRouteChange, onUpdate, onCompare }: { conversation: Conversation; providers: RuntimeProvider[]; preferredAccountId: string; onRouteChange: (id: string) => void; onUpdate: (messages: ChatMessage[]) => void; onCompare: (prompt: string) => void }) {
+function ChatView({ conversation, providers, preferredAccountId, escalateToGemini, onToggleGeminiEscalation, onRouteChange, onUpdate, onCompare }: { conversation: Conversation; providers: RuntimeProvider[]; preferredAccountId: string; escalateToGemini: boolean; onToggleGeminiEscalation: () => void; onRouteChange: (id: string) => void; onUpdate: (messages: ChatMessage[]) => void; onCompare: (prompt: string) => void }) {
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState(false);
   const [loadingOlder,setLoadingOlder]=useState(false);
@@ -107,7 +167,7 @@ function ChatView({ conversation, providers, preferredAccountId, onRouteChange, 
   function trackScroll(){const element=messagesContainer.current;if(element)autoScroll.current=element.scrollHeight-element.scrollTop-element.clientHeight<120;}
   async function loadOlder(){if(!olderCursor||loadingOlder)return;setLoadingOlder(true);try{const older=await loadConversation(conversation.id,olderCursor);onUpdate([...older.messages,...messages.filter((message)=>!older.messages.some((olderMessage)=>olderMessage.id===message.id))]);setOlderCursor(older.nextMessageCursor);}finally{setLoadingOlder(false);}}
 
-  async function sendText(value: string,routeOverride?:string) {
+  async function sendText(value: string, routeOverride?: string, geminiOverride?: boolean) {
     const prompt = value.trim();
     if (!prompt || pending || generationController.current) return;
     const assistantId = uid();
@@ -125,7 +185,7 @@ function ChatView({ conversation, providers, preferredAccountId, onRouteChange, 
     let completed = false;
     try {
       const history = next.filter((message) => !message.error && !["streaming", "interrupted", "cancelled"].includes(message.streamState ?? "complete")).slice(-100).map(({ role, text }) => ({ role, content: text }));
-      const response = await apiFetch("/api/chat/stream", { method: "POST", signal: controller.signal, headers: { "content-type": "application/json", accept: "text/event-stream" }, body: JSON.stringify({ messages: history, preferredAccountId: routeOverride||preferredAccountId || undefined,conversationId:conversation.id,userMessageId:next.at(-1)!.id,assistantMessageId:assistantId }) });
+      const response = await apiFetch("/api/chat/stream", { method: "POST", signal: controller.signal, headers: { "content-type": "application/json", accept: "text/event-stream" }, body: JSON.stringify({ messages: history, preferredAccountId: routeOverride||preferredAccountId || undefined, escalateToGemini: geminiOverride ?? escalateToGemini, conversationId:conversation.id,userMessageId:next.at(-1)!.id,assistantMessageId:assistantId }) });
       const headerGenerationId=response.headers.get("x-generation-id");if(headerGenerationId){generationId.current=headerGenerationId;updateAssistant({generationId:headerGenerationId});}
       if (response.ok && response.headers.get("content-type")?.includes("text/event-stream")) setDraft((current) => current === value ? "" : current);
       await consumeChatSse(response, ({ event, data }) => {
@@ -172,11 +232,17 @@ function ChatView({ conversation, providers, preferredAccountId, onRouteChange, 
   function keepPartial(id:string){onUpdate(messages.map((message)=>message.id===id?{...message,error:false,recovery:undefined}:message));}
   function continueElsewhere(message:ChatMessage){const alternate=providers.find((provider)=>provider.id!==message.route?.accountId);if(!alternate)return;onRouteChange(alternate.id);void sendText(`Continue from this partial assistant response without repeating it:\n\n${message.text}`,alternate.id);}
 
-  return <div className="chat-layout"><main className="conversation"><div className="conversation-heading"><div><span className="eyebrow">ACTIVE SESSION</span><h2>{conversation.title}</h2></div><div className="runtime-ready"><span className={providers.length ? "" : "offline-dot"} /> {providers.length} route{providers.length === 1 ? "" : "s"} ready</div></div>
+  function escalateLastToGemini() {
+    if (!escalateToGemini) onToggleGeminiEscalation();
+    const lastUser = [...messages].reverse().find((item) => item.role === "user");
+    if (lastUser) void sendText(lastUser.text, undefined, true);
+  }
+
+  return <div className="chat-layout"><main className="conversation"><div className="conversation-heading"><div className="conversation-title-group"><span className="eyebrow">ACTIVE SESSION</span><h2>{conversation.title}</h2></div><div className="chat-header-controls"><button type="button" className={`gemini-escalate-toggle ${escalateToGemini ? "active" : ""}`} onClick={onToggleGeminiEscalation} title="Default auto-fallback stays on Local Ollama -> Free Cloud pool. Toggle ON to allow automatic fallback to Gemini monthly credits."><Zap size={13} /><span>{escalateToGemini ? "Gemini escalation: ON" : "Escalate to Gemini"}</span></button><div className="runtime-ready"><span className={providers.length ? "" : "offline-dot"} /> {providers.length} route{providers.length === 1 ? "" : "s"} ready</div></div></div>
     <div className="messages" ref={messagesContainer} onScroll={trackScroll}>{messages.length === 0 && <div className="empty-chat"><div><Sparkles size={22} /></div><h3>What should we work on?</h3><p>Ask anything. Chat history is stored in your server-side account; provider credentials remain encrypted on the server.</p><div className="prompt-chips">{["Write a 7-day launch plan", "Review my product idea", "Create a landing-page brief"].map((text) => <button key={text} onClick={() => void sendText(text)}>{text}</button>)}</div></div>}
       {olderCursor&&<button className="older-messages" disabled={loadingOlder} onClick={()=>void loadOlder()}>{loadingOlder?"Loading older messages…":"Load older messages"}</button>}
       {messages.length > 0 && <div className="date-divider"><span>Today</span></div>}
-      {messages.map((message) => <article className={`message ${message.role}${message.error ? " error" : ""}${message.streamState ? ` ${message.streamState}` : ""}`} key={message.id}>{message.role === "assistant" && <div className="assistant-avatar"><Sparkles size={16} /></div>}<div><div className="message-meta">{message.role === "assistant" ? <><strong>FATE</strong><span>{message.route ? `${message.streamState === "streaming" ? "streaming" : "via"} ${message.route.provider.toUpperCase()} · ${message.route.model}` : message.streamState === "streaming" ? "Finding an available route…" : "Router error"}</span></> : <strong>You</strong>}</div><MessageContent text={message.text || (message.streamState === "streaming" ? "Waiting for the first token…" : "")}/>{message.streamState === "streaming" && message.text && <i className="stream-cursor" />}{message.role==="assistant"&&message.streamState==="complete"&&<div className="message-measurements"><span>{message.usage?.totalTokens!==undefined?`${message.usage.totalTokens} tokens`:"Usage unavailable"}</span>{message.finishReason&&<span>Finish: {message.finishReason}</span>}{message.generationId&&<span title={message.generationId}>Generation {message.generationId.slice(0,8)}</span>}</div>}{message.recovery && <div className="stream-recovery">{message.recovery}</div>}{message.role==="assistant"&&message.error&&message.streamState==="interrupted"&&<div className="recovery-actions"><button onClick={regenerate}>Retry from beginning</button><button disabled={!providers.some((provider)=>provider.id!==message.route?.accountId)} onClick={()=>continueElsewhere(message)}>Continue with another model</button><button onClick={()=>keepPartial(message.id)}>Keep partial response</button></div>}{message.role === "assistant" && !message.error && (!message.streamState || message.streamState === "complete") && <div className="answer-actions"><button onClick={() => void copy(message.text)}><Clipboard size={12} /> Copy</button><button onClick={regenerate}>Regenerate</button><button onClick={() => onCompare([...messages].reverse().find((item) => item.role === "user")?.text ?? "")}>Compare</button></div>}</div></article>)}
+      {messages.map((message) => <article className={`message ${message.role}${message.error ? " error" : ""}${message.streamState ? ` ${message.streamState}` : ""}`} key={message.id}>{message.role === "assistant" && <div className="assistant-avatar"><Sparkles size={16} /></div>}<div><div className="message-meta">{message.role === "assistant" ? <><strong>FATE</strong><span>{message.route ? `${message.streamState === "streaming" ? "streaming" : "via"} ${message.route.provider.toUpperCase()} · ${message.route.model}` : message.streamState === "streaming" ? "Finding an available route…" : "Router error"}</span></> : <strong>You</strong>}</div><MessageContent text={message.text || (message.streamState === "streaming" ? "Waiting for the first token…" : "")}/>{message.streamState === "streaming" && message.text && <i className="stream-cursor" />}{message.role==="assistant"&&message.streamState==="complete"&&<div className="message-measurements"><span>{message.usage?.totalTokens!==undefined?`${message.usage.totalTokens} tokens`:"Usage unavailable"}</span>{message.finishReason&&<span>Finish: {message.finishReason}</span>}{message.generationId&&<span title={message.generationId}>Generation {message.generationId.slice(0,8)}</span>}</div>}{message.recovery && <div className="stream-recovery">{message.recovery}</div>}{message.role==="assistant"&&message.error&&message.streamState==="interrupted"&&<div className="recovery-actions"><button onClick={regenerate}>Retry from beginning</button>{!escalateToGemini&&<button onClick={escalateLastToGemini}>Escalate to Gemini</button>}<button disabled={!providers.some((provider)=>provider.id!==message.route?.accountId)} onClick={()=>continueElsewhere(message)}>Continue with another model</button><button onClick={()=>keepPartial(message.id)}>Keep partial response</button></div>}{message.role === "assistant" && !message.error && (!message.streamState || message.streamState === "complete") && <div className="answer-actions"><button onClick={() => void copy(message.text)}><Clipboard size={12} /> Copy</button><button onClick={regenerate}>Regenerate</button><button onClick={() => onCompare([...messages].reverse().find((item) => item.role === "user")?.text ?? "")}>Compare</button></div>}</div></article>)}
       {pending && !lastAssistant?.text && <div className="thinking"><Activity className="spin" size={15} /> {lastAssistant?.recovery || (preferredAccountId ? "Connecting to your selected route…" : "Finding the first available provider…")}</div>}
       <div ref={messageEnd} />
       {messages.length > 0 && <section className="route-insight"><div className="insight-icon"><Zap size={17} /></div><div><span>ROUTING INSIGHT</span><strong>{lastRoute ? `${lastRoute.provider.toUpperCase()} ${lastStreamState === "streaming" ? "is streaming" : lastStreamState === "complete" ? "completed the latest response" : "stopped before completion"}` : "Waiting for an available route"}</strong><p>{lastStreamState === "interrupted" ? "Visible partial text is preserved and failover is intentionally blocked to prevent mixed-provider output." : lastRoute?.failedAttempts ? `${lastRoute.failedAttempts} route(s) failed before the first token; failover recovered safely.` : "Automatic failover is available until the first visible token."}</p></div>{lastRoute && <span className="healthy-label"><i /> {lastStreamState === "streaming" ? "Live" : lastRoute.latencyMs ? `${lastRoute.latencyMs} ms` : lastStreamState === "complete" ? "Complete" : "Stopped"}</span>}</section>}
@@ -201,14 +267,177 @@ function OpenRouterRegistry({accounts,onChanged}:{accounts:VaultAccount[];onChan
 
 function ProviderVault({ providers, onRefresh }: { providers: RuntimeProvider[]; onRefresh: () => void }) {
   const [accounts,setAccounts]=useState<VaultAccount[]>([]);const [error,setError]=useState("");const [busy,setBusy]=useState("");
-  const [form,setForm]=useState({provider:"openrouter",label:"",apiKey:"",model:"",priority:10});
+  const [form,setForm]=useState({provider:"openrouter",label:"",apiKey:"",model:"",priority:10,baseUrl:"",rpmLimit:"",rpdLimit:""});
   async function load(){setError("");try{const response=await apiFetch("/api/vault/accounts");const body=await response.json() as {accounts?:VaultAccount[];error?:string};if(!response.ok)throw new Error(body.error||"Vault unavailable");setAccounts(body.accounts||[]);}catch(reason){setError(reason instanceof Error?reason.message:"Vault unavailable");}}
   useEffect(()=>{void load();},[]);
-  async function add(event:FormEvent){event.preventDefault();setBusy("add");setError("");try{const response=await apiFetch("/api/vault/accounts",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...form,enabled:true})});const body=await response.json() as {error?:string};if(!response.ok)throw new Error(body.error||"Account could not be added");setForm({...form,label:"",apiKey:""});await load();onRefresh();}catch(reason){setError(reason instanceof Error?reason.message:"Account could not be added");}finally{setBusy("");}}
+  async function add(event:FormEvent){event.preventDefault();setBusy("add");setError("");try{const payload={provider:form.provider,label:form.label,apiKey:form.provider==="ollama"&&!form.apiKey.trim()?"ollama-local":form.apiKey,model:form.model,priority:form.priority,enabled:true,...(form.baseUrl.trim()?{baseUrl:form.baseUrl.trim()}:{}),...(form.rpmLimit.trim()?{rpmLimit:Number(form.rpmLimit)}:{}),...(form.rpdLimit.trim()?{rpdLimit:Number(form.rpdLimit)}:{})};const response=await apiFetch("/api/vault/accounts",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(payload)});const body=await response.json() as {error?:string};if(!response.ok)throw new Error(body.error||"Account could not be added");setForm({...form,label:"",apiKey:"",baseUrl:"",rpmLimit:"",rpdLimit:""});await load();onRefresh();}catch(reason){setError(reason instanceof Error?reason.message:"Account could not be added");}finally{setBusy("");}}
   async function change(account:VaultAccount,values:Partial<VaultAccount>){setBusy(account.id);try{const response=await apiFetch(`/api/vault/accounts/${account.id}`,{method:"PATCH",headers:{"content-type":"application/json"},body:JSON.stringify(values)});if(!response.ok)throw new Error("Account update failed");await load();onRefresh();}catch(reason){setError(reason instanceof Error?reason.message:"Account update failed");}finally{setBusy("");}}
   async function test(account:VaultAccount){setBusy(account.id);try{const response=await apiFetch(`/api/vault/accounts/${account.id}/test`,{method:"POST"});if(!response.ok)throw new Error("Connection test failed");await load();}catch(reason){setError(reason instanceof Error?reason.message:"Connection test failed");await load();}finally{setBusy("");}}
   async function remove(account:VaultAccount){if(!window.confirm(`Delete ${account.label}? This cannot be undone.`))return;setBusy(account.id);try{const response=await apiFetch(`/api/vault/accounts/${account.id}`,{method:"DELETE"});if(!response.ok)throw new Error("Delete failed");await load();onRefresh();}catch(reason){setError(reason instanceof Error?reason.message:"Delete failed");}finally{setBusy("");}}
-  return <div className="page-scroll"><div className="page-title"><div><span className="eyebrow">ENCRYPTED CONNECTIONS</span><h2>Provider vault</h2><p>Multiple per-user accounts, ordered for manual selection and automatic failover.</p></div><button className="secondary-button" onClick={()=>void load()}><Activity size={16}/>Refresh</button></div>{error&&<p className="inline-error" role="alert">{error}</p>}<form className="vault-form" onSubmit={add}><label>Provider<select value={form.provider} onChange={(event)=>setForm({...form,provider:event.target.value})}>{["openrouter","groq","openai","gemini","anthropic"].map((provider)=><option key={provider}>{provider}</option>)}</select></label><label>Account label<input required maxLength={80} value={form.label} onChange={(event)=>setForm({...form,label:event.target.value})}/></label><label>API key<input required type="password" autoComplete="off" minLength={8} value={form.apiKey} onChange={(event)=>setForm({...form,apiKey:event.target.value})}/></label><label>Default model<input required maxLength={240} value={form.model} onChange={(event)=>setForm({...form,model:event.target.value})}/></label><label>Priority<input required type="number" min={0} max={10000} value={form.priority} onChange={(event)=>setForm({...form,priority:Number(event.target.value)})}/></label><button className="primary-button" disabled={busy==="add"}>{busy==="add"?"Encrypting…":"Add account"}</button></form><div className="provider-table">{accounts.map((account,index)=><article className="provider-row vault-account" key={account.id}><span className="priority-number">{String(index+1).padStart(2,"0")}</span><ProviderMark provider={account.provider}/><div className="provider-name"><strong>{account.label}</strong><span>{account.provider.toUpperCase()} · {account.maskedKey}</span></div><label className="provider-model"><small>MODEL</small><input aria-label={`Model for ${account.label}`} value={account.model} onBlur={(event)=>event.target.value!==account.model&&void change(account,{model:event.target.value})} onChange={(event)=>setAccounts((items)=>items.map((item)=>item.id===account.id?{...item,model:event.target.value}:item))}/></label><label>Priority<input className="priority-input" type="number" min={0} max={10000} value={account.priority} onChange={(event)=>setAccounts((items)=>items.map((item)=>item.id===account.id?{...item,priority:Number(event.target.value)}:item))} onBlur={()=>void change(account,{priority:account.priority})}/></label><div className="health-cell"><i className={`status-dot ${account.health==="healthy"?"healthy":account.health==="unhealthy"?"offline":""}`}/><span>{account.health}{account.testedAt?` · ${new Date(account.testedAt).toLocaleString()}`:""}</span></div><div className="vault-actions"><button className="secondary-button" disabled={busy===account.id} onClick={()=>void test(account)}>Test</button><button className="secondary-button" disabled={busy===account.id} onClick={()=>void change(account,{enabled:!account.enabled})}>{account.enabled?"Disable":"Enable"}</button><button className="secondary-button" disabled={busy===account.id} onClick={()=>void remove(account)}>Delete</button></div></article>)}{!accounts.length&&<div className="empty-state"><KeyRound size={26}/><h3>No provider accounts</h3><p>Add an account above. The complete key is encrypted server-side and never returned.</p></div>}</div><OpenRouterRegistry accounts={accounts} onChanged={async()=>{await load();onRefresh();}}/><section className="policy-card"><div><span className="eyebrow">SECURITY</span><h3>Keys remain server-only</h3><p>AES-256-GCM protects credentials at rest. Browser responses contain only masked identifiers.</p></div></section></div>;
+  return <div className="page-scroll"><div className="page-title"><div><span className="eyebrow">ENCRYPTED CONNECTIONS</span><h2>Provider vault</h2><p>Multiple named per-user keys, ordered for least-used healthy rotation and automatic failover.</p></div><button className="secondary-button" onClick={()=>void load()}><Activity size={16}/>Refresh</button></div>{error&&<p className="inline-error" role="alert">{error}</p>}<form className="vault-form vault-form-extended" onSubmit={add}><label>Provider<select value={form.provider} onChange={(event)=>setForm({...form,provider:event.target.value})}>{VAULT_PROVIDERS.map((provider)=><option key={provider}>{provider}</option>)}</select></label><label>Account label<input required maxLength={80} placeholder="e.g. OpenRouter Primary" value={form.label} onChange={(event)=>setForm({...form,label:event.target.value})}/></label><label>API key{form.provider==="ollama"?" (optional)":""}<input required={form.provider!=="ollama"} type="password" autoComplete="off" minLength={form.provider==="ollama"?0:8} placeholder={form.provider==="ollama"?"Local Ollama":""} value={form.apiKey} onChange={(event)=>setForm({...form,apiKey:event.target.value})}/></label><label>Default model<input required maxLength={240} placeholder="e.g. gemini-2.5-flash" value={form.model} onChange={(event)=>setForm({...form,model:event.target.value})}/></label><label>Priority<input required type="number" min={0} max={10000} value={form.priority} onChange={(event)=>setForm({...form,priority:Number(event.target.value)})}/></label><label>Base URL{form.provider==="openai-compatible"?" (required)":" (optional)"}<input required={form.provider==="openai-compatible"} maxLength={500} placeholder={form.provider==="ollama"?"http://localhost:11434":"https://..."} value={form.baseUrl} onChange={(event)=>setForm({...form,baseUrl:event.target.value})}/></label><label>RPM limit (opt)<input type="number" min={1} max={1000000} placeholder="auto" value={form.rpmLimit} onChange={(event)=>setForm({...form,rpmLimit:event.target.value})}/></label><label>RPD limit (opt)<input type="number" min={1} max={1000000} placeholder="auto" value={form.rpdLimit} onChange={(event)=>setForm({...form,rpdLimit:event.target.value})}/></label><button className="primary-button" disabled={busy==="add"}>{busy==="add"?"Encrypting…":"Add account"}</button></form><div className="provider-table">{accounts.map((account,index)=><article className="provider-row vault-account" key={account.id}><span className="priority-number">{String(index+1).padStart(2,"0")}</span><ProviderMark provider={account.provider}/><div className="provider-name"><strong>{account.label}</strong><span>{account.provider.toUpperCase()} · {account.maskedKey}</span></div><label className="provider-model"><small>MODEL</small><input aria-label={`Model for ${account.label}`} value={account.model} onBlur={(event)=>event.target.value!==account.model&&void change(account,{model:event.target.value})} onChange={(event)=>setAccounts((items)=>items.map((item)=>item.id===account.id?{...item,model:event.target.value}:item))}/></label><label>Priority<input className="priority-input" type="number" min={0} max={10000} value={account.priority} onChange={(event)=>setAccounts((items)=>items.map((item)=>item.id===account.id?{...item,priority:Number(event.target.value)}:item))} onBlur={()=>void change(account,{priority:account.priority})}/></label><div className="health-cell"><i className={`status-dot ${account.health==="healthy"?"healthy":account.health==="unhealthy"?"offline":""}`}/><span>{account.health}{account.testedAt?` · ${new Date(account.testedAt).toLocaleString()}`:""}</span></div><div className="vault-actions"><button className="secondary-button" disabled={busy===account.id} onClick={()=>void test(account)}>Test</button><button className="secondary-button" disabled={busy===account.id} onClick={()=>void change(account,{enabled:!account.enabled})}>{account.enabled?"Disable":"Enable"}</button><button className="secondary-button" disabled={busy===account.id} onClick={()=>void remove(account)}>Delete</button></div></article>)}{!accounts.length&&<div className="empty-state"><KeyRound size={26}/><h3>No provider accounts</h3><p>Add an account above. The complete key is encrypted server-side and never returned.</p></div>}</div><OpenRouterRegistry accounts={accounts} onChanged={async()=>{await load();onRefresh();}}/><section className="policy-card"><div><span className="eyebrow">SECURITY</span><h3>Keys remain server-only</h3><p>AES-256-GCM protects credentials at rest. Browser responses contain only masked identifiers.</p></div></section></div>;
+}
+
+function formatCooldown(ms: number): string {
+  if (ms <= 0) return "0s";
+  const totalSec = Math.ceil(ms / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return mins > 0 ? `${mins}m ${String(secs).padStart(2, "0")}s` : `${secs}s`;
+}
+
+function LimitsAndKeysView() {
+  const [snapshot, setSnapshot] = useState<LimitsSnapshot | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [resettingKey, setResettingKey] = useState("");
+
+  async function load(refresh = false) {
+    setLoading(true);
+    setError("");
+    try {
+      const response = await apiFetch(refresh ? "/api/limits/refresh" : "/api/limits", { method: refresh ? "POST" : "GET" });
+      const body = await response.json() as LimitsSnapshot & { error?: string };
+      if (!response.ok) throw new Error(body.error || "Could not load key limits");
+      setSnapshot(body);
+      setNowMs(Date.now());
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not load key limits");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function clearCooldown(keyId: string) {
+    setResettingKey(keyId);
+    setError("");
+    try {
+      const response = await apiFetch(`/api/limits/${encodeURIComponent(keyId)}/reset`, { method: "POST" });
+      const body = await response.json() as LimitsSnapshot & { error?: string };
+      if (!response.ok) throw new Error(body.error || "Could not clear cooldown");
+      setSnapshot(body);
+      setNowMs(Date.now());
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not clear cooldown");
+    } finally {
+      setResettingKey("");
+    }
+  }
+
+  useEffect(() => { void load(false); }, []);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const keys = snapshot?.keys ?? [];
+  const summary = snapshot?.summary;
+
+  return <div className="page-scroll">
+    <div className="page-title">
+      <div>
+        <span className="eyebrow">3-LAYER QUOTA & ROTATION TRACKER</span>
+        <h2>Limits & keys status</h2>
+        <p>Live provider key-info, captured response headers, and SQLite UTC usage per key. Raw keys never leave the server.</p>
+      </div>
+      <button className="secondary-button" disabled={loading} onClick={() => void load(true)}>
+        <Activity className={loading ? "spin" : ""} size={16} /> Refresh live info
+      </button>
+    </div>
+    {error && <p className="inline-error" role="alert">{error}</p>}
+    <div className="metric-grid">
+      <div className="metric-card"><strong>{summary?.totalKeys ?? 0}</strong><span>Tracked keys</span></div>
+      <div className="metric-card"><strong>{(summary?.healthyKeys ?? 0) + (summary?.unlimitedKeys ?? 0)}</strong><span>Healthy / unlimited</span></div>
+      <div className="metric-card"><strong>{summary?.cooldownKeys ?? 0}</strong><span>In cooldown</span></div>
+      <div className="metric-card"><strong>{summary?.requestsToday ?? 0}</strong><span>Requests today (UTC{snapshot?.utcDate ? ` · ${snapshot.utcDate}` : ""})</span></div>
+      <div className="metric-card"><strong>{summary?.totalTokensToday?.toLocaleString() ?? 0}</strong><span>Tokens today ({summary?.promptTokensToday ?? 0} in / {summary?.completionTokensToday ?? 0} out)</span></div>
+    </div>
+
+    <div className="limits-grid">
+      {keys.map((key) => {
+        const remainingMs = key.cooldownUntil ? Math.max(0, Date.parse(key.cooldownUntil) - nowMs) : 0;
+        const inCooldown = remainingMs > 0;
+        const effectiveStatus = inCooldown ? "cooldown" : key.status === "cooldown" ? "healthy" : key.status;
+        return <article className={`limit-card status-${effectiveStatus}`} key={key.keyId}>
+          <header className="limit-card-header">
+            <ProviderMark provider={key.provider} />
+            <div className="limit-title">
+              <div className="limit-title-row">
+                <strong>{key.label}</strong>
+                <span className={`source-badge ${key.source}`}>{key.source}</span>
+                <span className={`quota-source-badge ${key.quotaSource}`}>{key.quotaLabel}</span>
+                {key.quotaNote && <span className="quota-note-badge">{key.quotaNote}</span>}
+              </div>
+              <small>{key.provider.toUpperCase()} · {key.maskedKey} · {key.models.length} model{key.models.length === 1 ? "" : "s"}</small>
+            </div>
+            <div className={`key-status-pill ${effectiveStatus}`}>
+              <i className={`status-dot ${effectiveStatus === "healthy" || effectiveStatus === "unlimited" ? "healthy" : effectiveStatus === "cooldown" ? "degraded" : "offline"}`} />
+              <span>{effectiveStatus === "unlimited" ? "Unlimited (local)" : effectiveStatus === "cooldown" ? `Cooldown ${formatCooldown(remainingMs)}` : effectiveStatus}</span>
+            </div>
+          </header>
+
+          <div className="limit-metrics">
+            <div>
+              <small>RPM (current min)</small>
+              <strong>{key.rpmUsed}{key.rpmLimit !== null ? ` / ${key.rpmLimit}` : ""}</strong>
+              <span>{key.quotaSource === "local_unlimited" ? "Unlimited (local)" : key.estimatedRemainingRpm !== null ? `${key.estimatedRemainingRpm} est. left` : "Limit unknown"}</span>
+            </div>
+            <div>
+              <small>RPD (UTC day)</small>
+              <strong>{key.rpdUsed}{key.rpdLimit !== null ? ` / ${key.rpdLimit}` : ""}</strong>
+              <span>{key.quotaSource === "local_unlimited" ? "Unlimited (local)" : key.estimatedRemainingRpd !== null ? `${key.estimatedRemainingRpd} est. left` : "Tracked in SQLite"}</span>
+            </div>
+            <div>
+              <small>Tokens today (UTC)</small>
+              <strong>{key.totalTokensToday.toLocaleString()}</strong>
+              <span>{key.promptTokensToday.toLocaleString()} prompt · {key.completionTokensToday.toLocaleString()} completion</span>
+            </div>
+            <div>
+              <small>Live credit / headers</small>
+              {key.liveInfo ? <>
+                <strong>{key.liveInfo.remaining !== null ? `$${key.liveInfo.remaining.toFixed(4)} left` : key.liveInfo.isFreeTier ? "Free tier" : "Active"}</strong>
+                <span>{key.liveInfo.usageDaily !== null ? `$${key.liveInfo.usageDaily.toFixed(4)} today` : key.liveInfo.rateLimitRequests ? `${key.liveInfo.rateLimitRequests}/${key.liveInfo.rateLimitInterval ?? "interval"}` : "Live key-info"}</span>
+              </> : key.headers ? <>
+                <strong>{key.headers.remainingRequests !== undefined ? `${key.headers.remainingRequests} req left` : key.headers.remainingTokens !== undefined ? `${key.headers.remainingTokens} tok left` : "Headers captured"}</strong>
+                <span>{key.headers.resetRequestsAt ? `Resets ${new Date(key.headers.resetRequestsAt).toLocaleTimeString()}` : `Captured ${new Date(key.headers.capturedAt).toLocaleTimeString()}`}</span>
+              </> : <>
+                <strong>{key.quotaSource === "local_unlimited" ? "Unlimited (local)" : "No headers yet"}</strong>
+                <span>{key.quotaLabel}</span>
+              </>}
+            </div>
+          </div>
+
+          {(inCooldown || key.lastError) && <div className="limit-alerts">
+            {inCooldown && <div className="limit-cooldown-bar">
+              <Clock size={14} />
+              <span>Cooldown active: <b>{formatCooldown(remainingMs)}</b>{key.cooldownReason ? ` — ${key.cooldownReason}` : ""}</span>
+              <button className="secondary-button" disabled={resettingKey === key.keyId} onClick={() => void clearCooldown(key.keyId)}>
+                <RotateCcw size={12} /> Clear cooldown
+              </button>
+            </div>}
+            {key.lastError && <div className="limit-error-bar">
+              <AlertTriangle size={14} />
+              <span>Last error{key.lastErrorStatus ? ` (HTTP ${key.lastErrorStatus})` : ""}: {key.lastError}{key.lastErrorAt ? ` · ${new Date(key.lastErrorAt).toLocaleTimeString()}` : ""}</span>
+            </div>}
+          </div>}
+
+          <footer className="limit-card-footer">
+            <span><Cpu size={12} /> Models: {key.models.slice(0, 4).join(", ")}{key.models.length > 4 ? ` +${key.models.length - 4} more` : ""}</span>
+            <span>{key.lastUsedAt ? `Last used ${new Date(key.lastUsedAt).toLocaleTimeString()}` : "Never used yet"}</span>
+          </footer>
+        </article>;
+      })}
+      {!keys.length && !loading && <div className="empty-state"><KeyRound size={26} /><h3>No API keys or local models configured</h3><p>Add provider keys in Provider Vault or configure environment variables to track quotas and rotation.</p></div>}
+    </div>
+
+    <section className="policy-card">
+      <div>
+        <span className="eyebrow">ZERO SECRET EXPOSURE</span>
+        <h3>Masked telemetry only</h3>
+        <p>Raw API keys are encrypted at rest with AES-256-GCM or read server-side from environment variables and are never included in API responses.</p>
+      </div>
+    </section>
+  </div>;
 }
 
 function CompareModels({ providers, initialPrompt, onUse }: { providers: RuntimeProvider[]; initialPrompt: string; onUse: (text: string) => void }) {
@@ -382,6 +611,7 @@ function WorkspaceApp({session,onSession,onSignedOut}:{session:SessionState;onSe
   const [searchLoading, setSearchLoading] = useState(false);
   const [comparePrompt, setComparePrompt] = useState("");
   const [preferredAccountId, setPreferredAccountId] = useState("");
+  const [escalateToGemini, setEscalateToGemini] = useState(false);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [selectedId, setSelectedId] = useState(()=>localStorage.getItem(SELECTED_CONVERSATION_KEY)||"");
   const [persistenceState, setPersistenceState] = useState<"loading" | "ready" | "offline" | "error">("loading");
@@ -507,7 +737,7 @@ function WorkspaceApp({session,onSession,onSignedOut}:{session:SessionState;onSe
   }
   const searchItems = searchQuery.trim() ? searchResults : conversations;
 
-  return <div className="app-shell"><Sidebar active={active} onChange={setActive} mobileOpen={mobileOpen} onClose={() => setMobileOpen(false)} providers={providers} conversations={conversations} selectedId={selectedId} onSelect={selectChat} onNew={() => void createChat()} onDelete={(id) => void deleteChat(id)} onRename={(id) => void renameChat(id)} onArchive={(id,archived)=>void archiveChat(id,archived)} onExport={(id)=>void exportChat(id)} onLoadMore={() => void loadConversationPage(false)} hasMore={Boolean(nextCursor)} loadingMore={loadingMore} /><section className="workspace"><Topbar title={active} providers={providers} preferredAccountId={preferredAccountId} onRouteChange={changePreferredRoute} onMenu={() => setMobileOpen(true)} onSearch={() => setSearchOpen(true)} onSettings={() => setSettingsOpen(true)} />{(persistenceState !== "ready" || migrationPreview.conversations > 0) && <div className={`persistence-banner ${persistenceState}`}><div><ShieldCheck size={16} /><span>{migrationPreview.conversations > 0 ? `${migrationPreview.conversations} browser conversation(s), ${migrationPreview.messages} message(s), are available to import.` : persistenceMessage}</span></div><div>{migrationPreview.conversations > 0 && <><button onClick={() => void migrateBrowserHistory()}>Review & import</button><button onClick={dismissMigration}>Skip permanently</button></>}{persistenceState !== "ready" && persistenceState !== "loading" && <button onClick={() => void loadConversationPage(true)}>Retry</button>}</div></div>}<div className="workspace-content">{active === "Chat" && (conversationLoading ? <ConversationState state="loading" message="Loading messages and route metadata…" onRetry={() => selectedId && void loadChat(selectedId)} onNew={() => void createChat()} /> : selected ? <ChatView conversation={selected} providers={providers} preferredAccountId={preferredAccountId} onRouteChange={changePreferredRoute} onUpdate={updateMessages} onCompare={startCompare} /> : <ConversationState state={persistenceState} message={persistenceState === "ready" ? "Create a conversation to start durable server-side history." : persistenceMessage} onRetry={() => void loadConversationPage(true)} onNew={() => void createChat()} />)}{active === "Provider vault" && <ProviderVault providers={providers} onRefresh={refreshProviders} />}{active === "Compare models" && <CompareModels providers={providers} initialPrompt={comparePrompt} onUse={useComparison} />}{active === "Usage & cost" && <UsageView usage={usage} onRefresh={refreshUsage} />}{active === "Coding agent" && <CodingAgent providers={providers} />}</div></section>
+  return <div className="app-shell"><Sidebar active={active} onChange={setActive} mobileOpen={mobileOpen} onClose={() => setMobileOpen(false)} providers={providers} conversations={conversations} selectedId={selectedId} onSelect={selectChat} onNew={() => void createChat()} onDelete={(id) => void deleteChat(id)} onRename={(id) => void renameChat(id)} onArchive={(id,archived)=>void archiveChat(id,archived)} onExport={(id)=>void exportChat(id)} onLoadMore={() => void loadConversationPage(false)} hasMore={Boolean(nextCursor)} loadingMore={loadingMore} /><section className="workspace"><Topbar title={active} providers={providers} preferredAccountId={preferredAccountId} onRouteChange={changePreferredRoute} onMenu={() => setMobileOpen(true)} onSearch={() => setSearchOpen(true)} onSettings={() => setSettingsOpen(true)} />{(persistenceState !== "ready" || migrationPreview.conversations > 0) && <div className={`persistence-banner ${persistenceState}`}><div><ShieldCheck size={16} /><span>{migrationPreview.conversations > 0 ? `${migrationPreview.conversations} browser conversation(s), ${migrationPreview.messages} message(s), are available to import.` : persistenceMessage}</span></div><div>{migrationPreview.conversations > 0 && <><button onClick={() => void migrateBrowserHistory()}>Review & import</button><button onClick={dismissMigration}>Skip permanently</button></>}{persistenceState !== "ready" && persistenceState !== "loading" && <button onClick={() => void loadConversationPage(true)}>Retry</button>}</div></div>}<div className="workspace-content">{active === "Chat" && (conversationLoading ? <ConversationState state="loading" message="Loading messages and route metadata…" onRetry={() => selectedId && void loadChat(selectedId)} onNew={() => void createChat()} /> : selected ? <ChatView conversation={selected} providers={providers} preferredAccountId={preferredAccountId} escalateToGemini={escalateToGemini} onToggleGeminiEscalation={() => setEscalateToGemini((value) => !value)} onRouteChange={changePreferredRoute} onUpdate={updateMessages} onCompare={startCompare} /> : <ConversationState state={persistenceState} message={persistenceState === "ready" ? "Create a conversation to start durable server-side history." : persistenceMessage} onRetry={() => void loadConversationPage(true)} onNew={() => void createChat()} />)}{active === "Provider vault" && <ProviderVault providers={providers} onRefresh={refreshProviders} />}{active === "Limits & keys" && <LimitsAndKeysView />}{active === "Compare models" && <CompareModels providers={providers} initialPrompt={comparePrompt} onUse={useComparison} />}{active === "Usage & cost" && <UsageView usage={usage} onRefresh={refreshUsage} />}{active === "Coding agent" && <CodingAgent providers={providers} />}</div></section>
     {settingsOpen && <SettingsModal onClose={() => setSettingsOpen(false)} conversations={conversations} onClear={() => void clearChats()} onExportAll={()=>void exportAll()} session={session} onSession={onSession} onSignedOut={onSignedOut}/>}
     {searchOpen && <div className="modal-backdrop search-backdrop" onMouseDown={() => setSearchOpen(false)}><section className="search-modal" onMouseDown={(event) => event.stopPropagation()}><div><Search size={17} /><input ref={searchRef} value={searchQuery} placeholder="Search titles and message content…" onChange={(event) => setSearchQuery(event.target.value)} /><kbd>Esc</kbd></div>{searchLoading && <div className="search-status"><Activity className="spin" size={14} /> Searching server history…</div>}{!searchLoading && searchItems.map((item) => <button key={item.id} onClick={() => { if (!conversations.some((existing) => existing.id === item.id)) setConversations((current) => [item, ...current]); selectChat(item.id); setSearchOpen(false); }}><MessageSquareText size={15} /><span>{item.title}</span></button>)}{!searchLoading && !searchItems.length && <div className="search-status">No conversations found.</div>}</section></div>}
   </div>;
@@ -522,4 +752,4 @@ function AuthScreen({onAuthenticated,expired=false}:{onAuthenticated:(session:Se
 
 function LocalWorkspaceClaim({onClaimed}:{onClaimed:(workspace:AuthWorkspace)=>void}){const [claim,setClaim]=useState<{workspaceId:string;name:string;conversations:number;messages:number}|null>(null),[busy,setBusy]=useState(false),[dismissed,setDismissed]=useState(false);useEffect(()=>{apiFetch("/api/workspaces/local-claim").then((response)=>response.json()).then((body:{claim?:typeof claim})=>setClaim(body.claim??null)).catch(()=>undefined);},[]);if(!claim||dismissed)return null;async function accept(){if(!claim||!window.confirm(`Claim “${claim.name}” with ${claim.conversations} conversation(s) and ${claim.messages} message(s)? No data will be deleted.`))return;setBusy(true);try{const response=await apiFetch("/api/workspaces/local-claim",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({workspaceId:claim.workspaceId,confirmation:"CLAIM LOCAL WORKSPACE"})}),body=await response.json() as {workspace?:AuthWorkspace;error?:string};if(!response.ok||!body.workspace)throw new Error(body.error||"Claim failed");const workspace=await switchWorkspace(body.workspace.id);onClaimed(workspace);setClaim(null);}catch(reason){window.alert(reason instanceof Error?reason.message:"Claim failed; existing data was left unchanged.");}finally{setBusy(false);}}return <div className="claim-banner" role="status"><div><strong>Existing local workspace found</strong><span>{claim.conversations} conversation(s) · {claim.messages} message(s). It has not been attached to any account.</span></div><button className="primary-button" disabled={busy} onClick={()=>void accept()}>{busy?"Claiming…":"Review & claim"}</button><button className="secondary-button" onClick={()=>setDismissed(true)}>Not now</button></div>;}
 
-export default function App(){const [session,setSession]=useState<SessionState|null>(null),[loading,setLoading]=useState(true),[expired,setExpired]=useState(false),[workspaces,setWorkspaces]=useState<AuthWorkspace[]>([]);useEffect(()=>{currentSession().then((value)=>{setSession(value);if(value)void listWorkspaces().then((page)=>setWorkspaces(page.workspaces));}).finally(()=>setLoading(false));const listener=()=>{setSession(null);setExpired(true);};window.addEventListener("fate-session-expired",listener);return()=>window.removeEventListener("fate-session-expired",listener);},[]);if(loading)return <main className="auth-page"><Activity className="spin" aria-label="Validating session"/><span className="sr-only">Validating secure session</span></main>;if(!session)return <AuthScreen expired={expired} onAuthenticated={(value)=>{setSession(value);setExpired(false);void listWorkspaces().then((page)=>setWorkspaces(page.workspaces));}}/>;return <div className="authenticated-shell"><LocalWorkspaceClaim onClaimed={(workspace)=>{setSession({...session,workspace});void listWorkspaces().then((page)=>setWorkspaces(page.workspaces));}}/><div className="session-toolbar"><label><Building2 size={14}/><span className="sr-only">Active workspace</span><select value={session.workspace.id} onChange={(event)=>void switchWorkspace(event.target.value).then((workspace)=>setSession({...session,workspace}))}>{workspaces.map((workspace)=><option value={workspace.id} key={workspace.id}>{workspace.name} · {workspace.role}</option>)}</select></label><button className="session-button" onClick={()=>void logout().then(()=>setSession(null))} aria-label={`Sign out ${session.user.displayName}`}>Sign out</button></div><WorkspaceApp key={session.workspace.id} session={session} onSession={(value)=>{setSession(value);void listWorkspaces().then((page)=>setWorkspaces(page.workspaces));}} onSignedOut={()=>setSession(null)}/></div>;}
+export default function App(){const [session,setSession]=useState<SessionState|null>(null),[loading,setLoading]=useState(true),[expired,setExpired]=useState(false),[workspaces,setWorkspaces]=useState<AuthWorkspace[]>([]);useEffect(()=>{currentSession().then((value)=>{setSession(value);if(value)void listWorkspaces().then((page)=>setWorkspaces(page.workspaces));}).finally(()=>setLoading(false));const listener=()=>{setSession(null);setExpired(true);};window.addEventListener("fate-session-expired",listener);return()=>window.removeEventListener("fate-session-expired",listener);},[]);if(loading)return <main className="auth-page"><Activity className="spin" aria-label="Validating session"/><span className="sr-only">Validating secure session</span></main>;if(!session)return <AuthScreen expired={expired} onAuthenticated={(value)=>{setSession(value);setExpired(false);void listWorkspaces().then((page)=>setWorkspaces(page.workspaces));}}/>;return <div className="authenticated-shell"><header className="session-toolbar" aria-label="Account and workspace switcher"><div className="session-identity"><ShieldCheck size={14}/><span>{session.user.displayName}</span><small>{session.workspace.role}</small></div><div className="session-controls"><label><Building2 size={14}/><span className="sr-only">Active workspace</span><select value={session.workspace.id} onChange={(event)=>void switchWorkspace(event.target.value).then((workspace)=>setSession({...session,workspace}))}>{workspaces.map((workspace)=><option value={workspace.id} key={workspace.id}>{workspace.name} · {workspace.role}</option>)}</select></label><button className="session-button" onClick={()=>void logout().then(()=>setSession(null))} aria-label={`Sign out ${session.user.displayName}`}>Sign out</button></div></header><LocalWorkspaceClaim onClaimed={(workspace)=>{setSession({...session,workspace});void listWorkspaces().then((page)=>setWorkspaces(page.workspaces));}}/><WorkspaceApp key={session.workspace.id} session={session} onSession={(value)=>{setSession(value);void listWorkspaces().then((page)=>setWorkspaces(page.workspaces));}} onSignedOut={()=>setSession(null)}/></div>;}

@@ -1,4 +1,21 @@
+import dotenv from "dotenv";
+import { readFileSync } from "node:fs";
 import type { ProviderAccount, ProviderName } from "./types";
+
+export const ALL_PROVIDERS: readonly ProviderName[] = [
+  "openai",
+  "openrouter",
+  "groq",
+  "gemini",
+  "anthropic",
+  "cerebras",
+  "mistral",
+  "cloudflare",
+  "nvidia",
+  "sambanova",
+  "ollama",
+  "openai-compatible",
+];
 
 const defaults: Record<ProviderName, string> = {
   openai: "gpt-4.1-mini",
@@ -6,49 +23,282 @@ const defaults: Record<ProviderName, string> = {
   groq: "llama-3.1-8b-instant",
   gemini: "gemini-2.5-flash",
   anthropic: "claude-sonnet-4-20250514",
+  cerebras: "llama-3.3-70b",
+  mistral: "mistral-small-latest",
+  cloudflare: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+  nvidia: "meta/llama-3.1-70b-instruct",
+  sambanova: "Meta-Llama-3.3-70B-Instruct",
+  ollama: "qwen2.5-coder:7b",
+  "openai-compatible": "gpt-4o-mini",
 };
+
+export const defaultProviderBaseUrls: Partial<Record<ProviderName, string>> = {
+  openai: "https://api.openai.com",
+  openrouter: "https://openrouter.ai/api",
+  groq: "https://api.groq.com/openai",
+  gemini: "https://generativelanguage.googleapis.com",
+  anthropic: "https://api.anthropic.com",
+  cerebras: "https://api.cerebras.ai",
+  mistral: "https://api.mistral.ai",
+  nvidia: "https://integrate.api.nvidia.com/v1",
+  sambanova: "https://api.sambanova.ai/v1",
+  ollama: "http://localhost:11434",
+};
+
+const loadedExternalPaths = new Set<string>();
+
+export function loadExternalProvidersEnv(customPath?: string): { loaded: boolean; applied: number; path?: string } {
+  const filePath = (customPath ?? process.env.PROVIDERS_ENV_PATH)?.trim();
+  if (!filePath) return { loaded: false, applied: 0 };
+  loadedExternalPaths.add(filePath);
+  try {
+    const raw = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    const parsed = dotenv.parse(raw);
+    let applied = 0;
+    for (const [key, value] of Object.entries(parsed)) {
+      const existing = process.env[key];
+      if (existing === undefined || existing === "") {
+        process.env[key] = value;
+        applied += 1;
+      }
+    }
+    return { loaded: true, applied, path: filePath };
+  } catch {
+    console.warn(JSON.stringify({ level: "warn", event: "providers_env_unavailable", path: filePath }));
+    return { loaded: false, applied: 0, path: filePath };
+  }
+}
+
+export function resetExternalProvidersEnvCacheForTests() {
+  loadedExternalPaths.clear();
+}
+
+export function isProviderName(value: unknown): value is ProviderName {
+  return typeof value === "string" && (ALL_PROVIDERS as readonly string[]).includes(value);
+}
+
+export function maskApiKey(key: string): string {
+  const cleaned = key.replace(/\s/g, "");
+  if (!cleaned || cleaned === "ollama-local") return "Local (no key)";
+  return `••••••••${cleaned.slice(-4) || "key"}`;
+}
+
+interface NamedEnvKey {
+  label: string;
+  apiKey: string;
+}
+
+function parseNamedKeys(singleValue: string | undefined, multiValue: string | undefined, provider: ProviderName): NamedEnvKey[] {
+  const entries: NamedEnvKey[] = [];
+  const seenKeys = new Set<string>();
+  const push = (label: string, apiKey: string) => {
+    const trimmed = apiKey.trim();
+    if (!trimmed || seenKeys.has(trimmed)) return;
+    seenKeys.add(trimmed);
+    entries.push({ label: label.trim() || `${provider}-key-${entries.length + 1}`, apiKey: trimmed });
+  };
+
+  if (singleValue?.trim()) {
+    push(`${provider}-default`, singleValue);
+  }
+
+  if (multiValue?.trim()) {
+    const raw = multiValue.trim();
+    if (raw.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const [index, item] of parsed.entries()) {
+            if (typeof item === "string") {
+              push(`${provider}-key-${index + 1}`, item);
+            } else if (item && typeof item === "object") {
+              const obj = item as Record<string, unknown>;
+              if (typeof obj.apiKey === "string") {
+                push(typeof obj.label === "string" ? obj.label : `${provider}-key-${index + 1}`, obj.apiKey);
+              }
+            }
+          }
+          return entries;
+        }
+      } catch {
+        // Fall through to comma-separated parsing.
+      }
+    }
+
+    for (const part of raw.split(",")) {
+      const token = part.trim();
+      if (!token) continue;
+      const colonMatch = /^([A-Za-z0-9_-]{1,40}):(.+)$/.exec(token);
+      if (colonMatch) {
+        push(colonMatch[1], colonMatch[2]);
+      } else {
+        push(`${provider}-key-${entries.length + 1}`, token);
+      }
+    }
+  }
+
+  return entries;
+}
+
+function parseIndexedOpenRouterKeys(): NamedEnvKey[] {
+  return Object.keys(process.env)
+    .map((envName) => {
+      const match = /^OPENROUTER_KEY_(\d+)$/.exec(envName);
+      return match ? { index: Number(match[1]), envName, value: process.env[envName]?.trim() || "" } : null;
+    })
+    .filter((entry): entry is { index: number; envName: string; value: string } => Boolean(entry && entry.value))
+    .sort((a, b) => a.index - b.index)
+    .map((entry) => ({ label: `openrouter-key-${entry.index}`, apiKey: entry.value }));
+}
+
+function mergeNamedKeys(...lists: NamedEnvKey[][]): NamedEnvKey[] {
+  const merged: NamedEnvKey[] = [];
+  const seenKeys = new Set<string>();
+  for (const list of lists) {
+    for (const item of list) {
+      if (!item.apiKey || seenKeys.has(item.apiKey)) continue;
+      seenKeys.add(item.apiKey);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+function positiveInt(value: unknown): number | undefined {
+  const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : Number.NaN;
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
 
 function fromEnvironment(): ProviderAccount[] {
   const accounts: ProviderAccount[] = [];
-  const values: Array<[ProviderName, string | undefined, string | undefined]> = [
-    ["openai", process.env.OPENAI_API_KEY, process.env.OPENAI_MODEL],
-    ["groq", process.env.GROQ_API_KEY, process.env.GROQ_MODEL],
-    ["gemini", process.env.GEMINI_API_KEY, process.env.GEMINI_MODEL],
-    ["anthropic", process.env.ANTHROPIC_API_KEY, process.env.ANTHROPIC_MODEL],
-  ];
 
-  const openRouterKey = process.env.OPENROUTER_API_KEY;
-  if (openRouterKey) {
+  // 1. Local Ollama first (default fallback chain: Local Ollama -> Free Cloud -> Gemini manual escalation)
+  const ollamaConfigured = Boolean(process.env.OLLAMA_BASE_URL?.trim() || process.env.OLLAMA_MODEL?.trim() || process.env.OLLAMA_ENABLED === "true");
+  if (ollamaConfigured && process.env.OLLAMA_ENABLED !== "false") {
+    accounts.push({
+      id: "ollama-local",
+      keyId: "local:ollama",
+      label: "Local Ollama",
+      source: "local",
+      provider: "ollama",
+      apiKey: "ollama-local",
+      model: process.env.OLLAMA_MODEL?.trim() || defaults.ollama,
+      priority: 5,
+      enabled: true,
+      baseUrl: (process.env.OLLAMA_BASE_URL?.trim() || defaultProviderBaseUrls.ollama!).replace(/\/+$/, ""),
+    });
+  }
+
+  // 2. OpenRouter (supports OPENROUTER_API_KEY, OPENROUTER_API_KEYS, and OPENROUTER_KEY_1..N)
+  const openRouterKeys = mergeNamedKeys(
+    parseNamedKeys(process.env.OPENROUTER_API_KEY, process.env.OPENROUTER_API_KEYS, "openrouter"),
+    parseIndexedOpenRouterKeys(),
+  );
+  if (openRouterKeys.length) {
     const configuredModels = process.env.OPENROUTER_MODELS
       ?.split(",")
       .map((model) => model.trim())
       .filter(Boolean)
       .slice(0, 25);
     const models = [...new Set(configuredModels?.length ? configuredModels : [process.env.OPENROUTER_MODEL || defaults.openrouter])];
-    for (const [index, model] of models.entries()) {
+    for (const [keyIndex, keyEntry] of openRouterKeys.entries()) {
+      const keyId = keyIndex === 0 && keyEntry.label === "openrouter-default" ? "env:openrouter:default" : `env:openrouter:${keyEntry.label}`;
+      for (const [modelIndex, model] of models.entries()) {
+        const isFree = model.endsWith(":free");
+        accounts.push({
+          id: keyIndex === 0 ? `openrouter-${modelIndex + 1}` : `openrouter-${keyIndex + 1}-${modelIndex + 1}`,
+          keyId,
+          label: keyEntry.label,
+          source: "env",
+          provider: "openrouter",
+          apiKey: keyEntry.apiKey,
+          model,
+          priority: (isFree ? 20 : 120) + accounts.length * 2,
+          enabled: true,
+          baseUrl: "https://openrouter.ai/api",
+          rpmLimit: positiveInt(process.env.OPENROUTER_RPM_LIMIT),
+          rpdLimit: positiveInt(process.env.OPENROUTER_RPD_LIMIT),
+        });
+      }
+    }
+  }
+
+  // 3. Cloudflare Workers AI (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN)
+  const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+  const cfToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
+  if (cfAccountId && cfToken) {
+    accounts.push({
+      id: "cloudflare-default",
+      keyId: "env:cloudflare:default",
+      label: "Cloudflare Workers AI",
+      source: "env",
+      provider: "cloudflare",
+      apiKey: cfToken,
+      model: process.env.CLOUDFLARE_MODEL?.trim() || defaults.cloudflare,
+      priority: 30,
+      enabled: true,
+      baseUrl: `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/ai`,
+    });
+  }
+
+  const standardProviders: Array<{
+    provider: Exclude<ProviderName, "openrouter" | "cloudflare" | "ollama" | "openai-compatible">;
+    basePriority: number;
+    single?: string;
+    multi?: string;
+    model?: string;
+    rpmLimit?: number;
+    rpdLimit?: number;
+  }> = [
+    { provider: "groq", basePriority: 10, single: process.env.GROQ_API_KEY, multi: process.env.GROQ_API_KEYS, model: process.env.GROQ_MODEL, rpmLimit: positiveInt(process.env.GROQ_RPM_LIMIT), rpdLimit: positiveInt(process.env.GROQ_RPD_LIMIT) },
+    { provider: "nvidia", basePriority: 40, single: process.env.NVIDIA_API_KEY, multi: process.env.NVIDIA_API_KEYS, model: process.env.NVIDIA_MODEL, rpmLimit: positiveInt(process.env.NVIDIA_RPM_LIMIT), rpdLimit: positiveInt(process.env.NVIDIA_RPD_LIMIT) },
+    { provider: "sambanova", basePriority: 50, single: process.env.SAMBANOVA_API_KEY, multi: process.env.SAMBANOVA_API_KEYS, model: process.env.SAMBANOVA_MODEL, rpmLimit: positiveInt(process.env.SAMBANOVA_RPM_LIMIT), rpdLimit: positiveInt(process.env.SAMBANOVA_RPD_LIMIT) },
+    { provider: "cerebras", basePriority: 60, single: process.env.CEREBRAS_API_KEY, multi: process.env.CEREBRAS_API_KEYS, model: process.env.CEREBRAS_MODEL, rpmLimit: positiveInt(process.env.CEREBRAS_RPM_LIMIT), rpdLimit: positiveInt(process.env.CEREBRAS_RPD_LIMIT) },
+    { provider: "mistral", basePriority: 70, single: process.env.MISTRAL_API_KEY, multi: process.env.MISTRAL_API_KEYS, model: process.env.MISTRAL_MODEL, rpmLimit: positiveInt(process.env.MISTRAL_RPM_LIMIT), rpdLimit: positiveInt(process.env.MISTRAL_RPD_LIMIT) },
+    { provider: "openai", basePriority: 110, single: process.env.OPENAI_API_KEY, multi: process.env.OPENAI_API_KEYS, model: process.env.OPENAI_MODEL, rpmLimit: positiveInt(process.env.OPENAI_RPM_LIMIT), rpdLimit: positiveInt(process.env.OPENAI_RPD_LIMIT) },
+    { provider: "anthropic", basePriority: 130, single: process.env.ANTHROPIC_API_KEY, multi: process.env.ANTHROPIC_API_KEYS, model: process.env.ANTHROPIC_MODEL, rpmLimit: positiveInt(process.env.ANTHROPIC_RPM_LIMIT), rpdLimit: positiveInt(process.env.ANTHROPIC_RPD_LIMIT) },
+    { provider: "gemini", basePriority: 200, single: process.env.GEMINI_API_KEY, multi: process.env.GEMINI_API_KEYS, model: process.env.GEMINI_MODEL, rpmLimit: positiveInt(process.env.GEMINI_RPM_LIMIT), rpdLimit: positiveInt(process.env.GEMINI_RPD_LIMIT) },
+  ];
+
+  for (const entry of standardProviders) {
+    const keys = parseNamedKeys(entry.single, entry.multi, entry.provider);
+    for (const [index, keyEntry] of keys.entries()) {
+      const isFirstDefault = index === 0 && keyEntry.label === `${entry.provider}-default`;
       accounts.push({
-        id: `openrouter-${index + 1}`,
-        provider: "openrouter",
-        apiKey: openRouterKey,
-        model,
-        priority: accounts.length * 10 + 10,
+        id: isFirstDefault ? `${entry.provider}-default` : `${entry.provider}-${keyEntry.label}`,
+        keyId: `env:${entry.provider}:${keyEntry.label}`,
+        label: keyEntry.label,
+        source: "env",
+        provider: entry.provider,
+        apiKey: keyEntry.apiKey,
+        model: entry.model?.trim() || defaults[entry.provider],
+        priority: entry.basePriority + index,
         enabled: true,
-        baseUrl: "https://openrouter.ai/api",
+        baseUrl: defaultProviderBaseUrls[entry.provider],
+        rpmLimit: entry.rpmLimit,
+        rpdLimit: entry.rpdLimit,
       });
     }
   }
 
-  for (const [provider, apiKey, model] of values) {
-    if (!apiKey) continue;
-    accounts.push({
-      id: provider + "-default",
-      provider,
-      apiKey,
-      model: model || defaults[provider],
-      priority: accounts.length * 10 + 10,
-      enabled: true,
-      baseUrl: provider === "groq" ? "https://api.groq.com/openai" : undefined,
-    });
+  const compatKeys = parseNamedKeys(process.env.OPENAI_COMPATIBLE_API_KEY, process.env.OPENAI_COMPATIBLE_API_KEYS, "openai-compatible");
+  const compatBaseUrl = process.env.OPENAI_COMPATIBLE_BASE_URL?.trim();
+  if (compatKeys.length && compatBaseUrl) {
+    for (const [index, keyEntry] of compatKeys.entries()) {
+      const label = index === 0 && process.env.OPENAI_COMPATIBLE_LABEL?.trim() ? process.env.OPENAI_COMPATIBLE_LABEL.trim() : keyEntry.label;
+      accounts.push({
+        id: index === 0 ? "openai-compatible-default" : `openai-compatible-${label}`,
+        keyId: `env:openai-compatible:${label}`,
+        label,
+        source: "env",
+        provider: "openai-compatible",
+        apiKey: keyEntry.apiKey,
+        model: process.env.OPENAI_COMPATIBLE_MODEL?.trim() || defaults["openai-compatible"],
+        priority: 140 + index,
+        enabled: true,
+        baseUrl: compatBaseUrl.replace(/\/+$/, ""),
+      });
+    }
   }
 
   return accounts;
@@ -62,32 +312,46 @@ function fromJson(value: string): ProviderAccount[] {
     if (!item || typeof item !== "object") throw new Error("Provider account at index " + index + " is invalid");
     const account = item as Record<string, unknown>;
     const provider = account.provider;
-    if (provider !== "openai" && provider !== "openrouter" && provider !== "groq" && provider !== "gemini" && provider !== "anthropic") {
+    if (!isProviderName(provider)) {
       throw new Error("Unsupported provider at index " + index);
     }
-    if (typeof account.apiKey !== "string" || account.apiKey.length < 8) {
+    const apiKey = typeof account.apiKey === "string" ? account.apiKey : provider === "ollama" ? "ollama-local" : "";
+    if (provider !== "ollama" && apiKey.length < 8) {
       throw new Error("Provider account at index " + index + " has no usable apiKey");
     }
 
+    const id = typeof account.id === "string" ? account.id : provider + "-" + (index + 1);
     return {
-      id: typeof account.id === "string" ? account.id : provider + "-" + (index + 1),
+      id,
+      keyId: typeof account.keyId === "string" ? account.keyId : id,
+      label: typeof account.label === "string" ? account.label : id,
+      source: provider === "ollama" ? "local" : "env",
       provider,
-      apiKey: account.apiKey,
+      apiKey,
       model: typeof account.model === "string" ? account.model : defaults[provider],
       priority: typeof account.priority === "number" ? account.priority : (index + 1) * 10,
       enabled: account.enabled !== false,
-      baseUrl: typeof account.baseUrl === "string" ? account.baseUrl : undefined,
+      baseUrl: typeof account.baseUrl === "string" ? account.baseUrl : defaultProviderBaseUrls[provider],
+      rpmLimit: positiveInt(account.rpmLimit),
+      rpdLimit: positiveInt(account.rpdLimit),
+      tpmLimit: positiveInt(account.tpmLimit),
     };
   });
 }
 
 export function loadProviderAccounts(): ProviderAccount[] {
+  const extPath = process.env.PROVIDERS_ENV_PATH?.trim();
+  if (extPath && !loadedExternalPaths.has(extPath)) {
+    loadExternalProvidersEnv(extPath);
+  }
   const json = process.env.FATE_PROVIDER_ACCOUNTS_JSON;
   const accounts = json ? fromJson(json) : fromEnvironment();
   return accounts.filter((account) => account.enabled).sort((a, b) => a.priority - b.priority);
 }
 
 export const providerTimeoutMs = Math.max(5_000, Number(process.env.PROVIDER_TIMEOUT_MS) || 45_000);
+export const ollamaDiscoveryTimeoutMs = Math.min(10_000, Math.max(500, Number(process.env.OLLAMA_TIMEOUT_MS) || 2_000));
+export const discoveryCacheTtlMs = Math.min(60 * 60_000, Math.max(30_000, Number(process.env.DISCOVERY_CACHE_TTL_MS) || 15 * 60_000));
 export function chatConcurrencyLimit() { return Math.min(10, Math.max(1, Number(process.env.FATE_CHAT_CONCURRENCY_PER_USER) || 2)); }
 export function chatMaxOutputBytes() { return Math.min(192 * 1024, Math.max(8 * 1024, Number(process.env.FATE_CHAT_MAX_OUTPUT_BYTES) || 48 * 1024)); }
 export function streamCheckpointMs(){return Math.min(5_000,Math.max(250,Number(process.env.FATE_STREAM_CHECKPOINT_MS)||750));}

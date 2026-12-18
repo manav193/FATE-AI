@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { LimitsTracker } from "./limits-tracker";
 import { NoRouteError, routeChat, routeChatStream, StreamCancelledError, StreamInterruptedError } from "./router";
 import type { ProviderAccount } from "./types";
 
@@ -263,3 +264,152 @@ test("a provider timeout before text aborts that stream and fails over", async (
 });
 
 test("streamed upstream errors are redacted and output limits are enforced",async()=>{const originalFetch=globalThis.fetch;const secret="sk-upstream-secret";let mode:"secret"|"large"="secret";globalThis.fetch=async()=>mode==="secret"?new Response(`data: {"error":{"message":"${secret}"}}\n\n`,{status:200,headers:{"content-type":"text/event-stream"}}):new Response('data: {"choices":[{"delta":{"content":"too large"}}]}\n\ndata: [DONE]\n\n',{status:200,headers:{"content-type":"text/event-stream"}});try{await assert.rejects(()=>routeChatStream([accounts[0]],{messages:[{role:"user",content:"hello"}]},new AbortController().signal,{onToken:()=>undefined}),(error:unknown)=>error instanceof NoRouteError&&!JSON.stringify(error.attempts).includes(secret)&&/streaming error/.test(error.attempts[0].reason));mode="large";await assert.rejects(()=>routeChatStream([accounts[0]],{messages:[{role:"user",content:"hello"}]},new AbortController().signal,{onToken:()=>undefined},1000,5),(error:unknown)=>error instanceof NoRouteError&&/output-size limit/.test(error.attempts[0].reason));}finally{globalThis.fetch=originalFetch;}});
+
+test("rotates least-used healthy key per provider and puts 429 keys on Retry-After cooldown", async () => {
+  const originalFetch = globalThis.fetch;
+  const tracker = new LimitsTracker();
+  const pool: ProviderAccount[] = [
+    { id: "key-a", keyId: "key-a", label: "Key A", provider: "groq", apiKey: "gsk-secret-a", model: "llama-3.1-8b-instant", priority: 10, enabled: true },
+    { id: "key-b", keyId: "key-b", label: "Key B", provider: "groq", apiKey: "gsk-secret-b", model: "llama-3.1-8b-instant", priority: 20, enabled: true },
+  ];
+  const seenKeys: string[] = [];
+  let failFirst = true;
+  globalThis.fetch = async (_input, init) => {
+    const auth = new Headers(init?.headers).get("authorization") || "";
+    seenKeys.push(auth);
+    if (failFirst && auth === "Bearer gsk-secret-a") {
+      failFirst = false;
+      return new Response(JSON.stringify({ error: { message: "rate limit" } }), {
+        status: 429,
+        headers: {
+          "content-type": "application/json",
+          "retry-after": "120",
+          "x-ratelimit-limit-requests": "30",
+          "x-ratelimit-remaining-requests": "0",
+        },
+      });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: `ok from ${auth}` } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    }), {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "x-ratelimit-limit-requests": "30",
+        "x-ratelimit-remaining-requests": "29",
+      },
+    });
+  };
+
+  try {
+    // 1st request: key-a fails with 429 (Retry-After: 120s) -> fails over to key-b
+    const first = await routeChat(pool, { messages: [{ role: "user", content: "hi" }] }, tracker);
+    assert.equal(first.result.accountId, "key-b");
+    assert.equal(first.attempts.length, 1);
+    assert.equal(first.attempts[0].retryAfterMs, 120_000);
+    assert.equal(tracker.isOnCooldown("key-a"), true);
+    assert.ok(tracker.cooldownRemainingMs("key-a") >= 115_000);
+
+    // 2nd request: key-a is skipped while in cooldown -> goes straight to key-b
+    const second = await routeChat(pool, { messages: [{ role: "user", content: "hi again" }] }, tracker);
+    assert.equal(second.result.accountId, "key-b");
+    assert.equal(second.attempts.length, 0);
+
+    // Clear cooldown on key-a: now key-a (1 use) < key-b (2 uses), so least-used healthy key-a runs first!
+    tracker.clearCooldown("key-a");
+    const third = await routeChat(pool, { messages: [{ role: "user", content: "back to least used" }] }, tracker);
+    assert.equal(third.result.accountId, "key-a");
+    assert.deepEqual(seenKeys, [
+      "Bearer gsk-secret-a",
+      "Bearer gsk-secret-b",
+      "Bearer gsk-secret-b",
+      "Bearer gsk-secret-a",
+    ]);
+
+    const snap = tracker.snapshot(pool);
+    assert.equal(JSON.stringify(snap).includes("gsk-secret-a"), false);
+    assert.equal(JSON.stringify(snap).includes("gsk-secret-b"), false);
+    assert.equal(snap.keys.find((k) => k.keyId === "key-a")?.totalTokensToday, 15);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("gracefully skips offline local Ollama and falls back to cloud provider", async () => {
+  const originalFetch = globalThis.fetch;
+  const tracker = new LimitsTracker();
+  const pool: ProviderAccount[] = [
+    { id: "ollama-local", keyId: "local:ollama", label: "Local Ollama", provider: "ollama", apiKey: "ollama-local", model: "llama3.2", priority: 10, enabled: true, baseUrl: "http://localhost:11434" },
+    { id: "cerebras-1", keyId: "cerebras-1", label: "Cerebras", provider: "cerebras", apiKey: "csk-test-key", model: "llama-3.3-70b", priority: 20, enabled: true },
+  ];
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("localhost:11434")) {
+      throw new TypeError("fetch failed: ECONNREFUSED");
+    }
+    assert.equal(url, "https://api.cerebras.ai/v1/chat/completions");
+    return new Response(JSON.stringify({ choices: [{ message: { content: "cerebras fallback" } }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  try {
+    const routed = await routeChat(pool, { messages: [{ role: "user", content: "hello" }] }, tracker);
+    assert.equal(routed.result.provider, "cerebras");
+    assert.equal(routed.result.text, "cerebras fallback");
+    assert.equal(routed.attempts[0].provider, "ollama");
+    assert.match(routed.attempts[0].reason, /offline or unreachable/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("protects Gemini credits by default and escalates Local Ollama -> Free Cloud -> Gemini only when opted in", async () => {
+  const originalFetch = globalThis.fetch;
+  const tracker = new LimitsTracker();
+  const pool: ProviderAccount[] = [
+    { id: "ollama-local", keyId: "local:ollama", provider: "ollama", apiKey: "ollama-local", model: "qwen2.5-coder:7b", priority: 5, enabled: true, baseUrl: "http://localhost:11434" },
+    { id: "groq-free", keyId: "groq-free", provider: "groq", apiKey: "gsk-test", model: "llama-3.1-8b-instant", priority: 10, enabled: true },
+    { id: "gemini-paid", keyId: "gemini-paid", provider: "gemini", apiKey: "AIza-test", model: "gemini-2.5-flash", priority: 200, enabled: true },
+  ];
+  const calledProviders: string[] = [];
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("localhost:11434")) {
+      calledProviders.push("ollama");
+      throw new TypeError("fetch failed: ECONNREFUSED");
+    }
+    if (url.includes("api.groq.com")) {
+      calledProviders.push("groq");
+      return new Response(JSON.stringify({ error: { message: "rate limit" } }), { status: 429, headers: { "retry-after": "60" } });
+    }
+    if (url.includes("generativelanguage.googleapis.com")) {
+      calledProviders.push("gemini");
+      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: "escalated to gemini" }] }, finishReason: "STOP" }] }), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  try {
+    // Without escalateToGemini, Gemini is NOT called after Ollama + Groq fail
+    await assert.rejects(
+      () => routeChat(pool, { messages: [{ role: "user", content: "hi" }] }, tracker),
+      (err: unknown) => err instanceof NoRouteError,
+    );
+    assert.deepEqual(calledProviders, ["ollama", "groq"]);
+
+    // Clear cooldowns and retry WITH escalateToGemini: true
+    tracker.clearCooldown("local:ollama");
+    tracker.clearCooldown("groq-free");
+    calledProviders.length = 0;
+
+    const escalated = await routeChat(pool, { messages: [{ role: "user", content: "hi" }], escalateToGemini: true }, tracker);
+    assert.equal(escalated.result.provider, "gemini");
+    assert.equal(escalated.result.text, "escalated to gemini");
+    assert.deepEqual(calledProviders, ["ollama", "groq", "gemini"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

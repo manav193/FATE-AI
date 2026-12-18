@@ -9,6 +9,8 @@ import { allowedCommands, cancelCommand, commandStatus, executeCommand, proposeC
 import { gitWorkspaceStatus } from "./git";
 import { providerOptions, routingAccounts, UnsupportedModelError } from "./model-routing";
 import { getOpenRouterModelCatalog, validatedOpenRouterModel } from "./openrouter-models";
+import { discoverOllamaStatus, getUnifiedModelCatalog } from "./model-catalog";
+import { workspaceLimitsTracker } from "./limits-tracker";
 import { recordRequest, usageSnapshot } from "./metrics";
 import { applyProposal, createProposal, rejectProposal, rollbackApply } from "./proposals";
 import { compareChat, NoRouteError, routeChat, routeChatStream, StreamCancelledError, StreamInterruptedError } from "./router";
@@ -18,7 +20,7 @@ import type { ConversationRepository, PersistedMessage } from "./conversations";
 import { clearCookieOptions, cookieOptions, rateLimit, requireAuth, requireCsrf,requireJson, sessionCookieName, sessionToken } from "./security";
 import { securityStore,SecurityStore } from "./security-store";
 import { executeProvider } from "./adapters";
-import { chatConcurrencyLimit, streamCheckpointMs } from "./config";
+import { chatConcurrencyLimit, defaultProviderBaseUrls, loadProviderAccounts, streamCheckpointMs } from "./config";
 import type { ChatStreamEventName } from "./types";
 
 const messageSchema = z.object({
@@ -30,12 +32,14 @@ const chatSchema = z.object({
   messages: z.array(messageSchema).min(1).max(100),
   temperature: z.number().min(0).max(2).optional(),
   preferredAccountId: z.string().trim().min(1).max(200).optional(),
+  escalateToGemini: z.boolean().optional(),
   conversationId:z.string().uuid().optional(),userMessageId:z.string().uuid().optional(),assistantMessageId:z.string().uuid().optional(),
 }).superRefine((value,context)=>{const ids=[value.conversationId,value.userMessageId,value.assistantMessageId];if(ids.some(Boolean)&&!ids.every(Boolean))context.addIssue({code:z.ZodIssueCode.custom,message:"Conversation and message IDs must be provided together"});});
 
 const agentSchema = z.object({
   task: z.string().trim().min(3).max(4_000),
   preferredAccountId: z.string().trim().min(1).max(200).optional(),
+  escalateToGemini: z.boolean().optional(),
 });
 
 const idSchema = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/);
@@ -52,9 +56,10 @@ const importConversationsSchema = z.object({importId:z.string().uuid(), conversa
 const credentialsSchema = z.object({ email: z.string().trim().toLowerCase().email().max(254), password: z.string().min(12).max(128), displayName: z.string().trim().min(1).max(80).optional() }).strict();
 const workspaceNameSchema=z.string().trim().min(1).max(80).regex(/^[^\u0000-\u001f\u007f]+$/);
 const roleSchema=z.enum(["owner","admin","member","viewer"]);
-const providerNameSchema = z.enum(["openrouter","groq","openai","gemini","anthropic"]);
-const vaultCreateSchema = z.object({ provider:providerNameSchema,label:z.string().trim().min(1).max(80),apiKey:z.string().trim().min(8).max(500),model:z.string().trim().min(1).max(240),priority:z.number().int().min(0).max(10000),enabled:z.boolean().default(true),baseUrl:z.string().trim().max(500).optional() }).strict();
-const vaultUpdateSchema = vaultCreateSchema.omit({provider:true,apiKey:true}).partial().strict();
+const providerNameSchema = z.enum(["openrouter","groq","openai","gemini","anthropic","cerebras","mistral","cloudflare","nvidia","sambanova","ollama","openai-compatible"]);
+const optionalLimitSchema = z.number().int().positive().max(1_000_000).nullable().optional();
+const vaultCreateSchema = z.object({ provider:providerNameSchema,label:z.string().trim().min(1).max(80),apiKey:z.string().trim().max(500).default(""),model:z.string().trim().min(1).max(240),priority:z.number().int().min(0).max(10000),enabled:z.boolean().default(true),baseUrl:z.string().trim().max(500).optional(),rpmLimit:optionalLimitSchema,rpdLimit:optionalLimitSchema,tpmLimit:optionalLimitSchema }).strict().superRefine((value,context)=>{if(value.provider!=="ollama"&&value.apiKey.length<8)context.addIssue({code:z.ZodIssueCode.custom,path:["apiKey"],message:"API key must be at least 8 characters"});});
+const vaultUpdateSchema = z.object({label:z.string().trim().min(1).max(80),model:z.string().trim().min(1).max(240),priority:z.number().int().min(0).max(10000),enabled:z.boolean(),baseUrl:z.string().trim().max(500),rpmLimit:optionalLimitSchema,rpdLimit:optionalLimitSchema,tpmLimit:optionalLimitSchema}).partial().strict();
 async function verifiedUsageCost(result:{provider:string;model:string;usage?:{inputTokens?:number;outputTokens?:number}}){if(result.provider!=="openrouter"||!result.usage)return{};const metadata=(await getOpenRouterModelCatalog()).models.find((model)=>model.id===result.model);if(!metadata||metadata.promptPricePerToken===null||metadata.completionPricePerToken===null||result.usage.inputTokens===undefined||result.usage.outputTokens===undefined)return{};return{estimatedCostUsd:result.usage.inputTokens*metadata.promptPricePerToken+result.usage.outputTokens*metadata.completionPricePerToken,pricingVerified:true};}
 
 export function createApp(dependencies: { conversations?: ConversationRepository; security?: SecurityStore; auth?: boolean } = {}) {
@@ -89,8 +94,9 @@ export function createApp(dependencies: { conversations?: ConversationRepository
   const userId=(response:express.Response)=>response.locals.auth!.user.id;
   const workspaceId=(response:express.Response)=>response.locals.auth!.workspace.id;
   const conversationWorkspace=async(response:express.Response)=>(await conversations.ensureWorkspace(userId(response),response.locals.auth!.workspace.name,workspaceId(response))).id;
-  const userProviderAccounts=(response:express.Response)=>authEnabled?security.routeAccounts(userId(response),workspaceId(response)):undefined;
+  const userProviderAccounts=(response:express.Response)=>authEnabled?[...security.routeAccounts(userId(response),workspaceId(response)),...loadProviderAccounts()]:loadProviderAccounts();
   const openRouterDiscoveryKey=(response:express.Response)=>userProviderAccounts(response)?.find((account)=>account.provider==="openrouter")?.apiKey;
+  const activeLimitsTracker=(response:express.Response)=>workspaceLimitsTracker(security,workspaceId(response));
   const userWorkspace=(response:express.Response)=>workspaceRoot(authEnabled?workspaceId(response):undefined);
   const workspacePrincipal=(response:express.Response)=>`${userId(response)}:${workspaceId(response)}`;
   const activeGenerations=new Map<string,{userId:string;workspaceId:string;controller:AbortController;startedAt:number}>();
@@ -124,7 +130,7 @@ export function createApp(dependencies: { conversations?: ConversationRepository
   app.get("/api/workspaces/local-claim",(_request,response)=>response.json({claim:security.localWorkspacePreview(userId(response))}));
   app.post("/api/workspaces/local-claim",(request,response)=>{const parsed=z.object({workspaceId:z.string().uuid(),confirmation:z.literal("CLAIM LOCAL WORKSPACE")}).strict().safeParse(request.body);if(!parsed.success){response.status(400).json({error:"Explicit claim confirmation is required"});return;}try{const workspace=security.claimLocalWorkspace(userId(response),parsed.data.workspaceId);response.json({workspace});}catch{response.status(409).json({error:"Local workspace could not be claimed"});}});
 
-  app.use("/api",(request,response,next)=>{if(!authEnabled){next();return;}try{let required:"viewer"|"member"|"admin"="viewer";if(request.path.startsWith("/vault/")||request.path==="/usage/limits")required="admin";else if(request.path==="/providers"||request.path.startsWith("/openrouter/"))required="member";else if(request.method!=="GET"&&!["/auth/logout","/auth/logout-all"].includes(request.path))required="member";security.authorize(userId(response),workspaceId(response),required);next();}catch{response.status(403).json({error:"Workspace access denied",requestId:response.locals.requestId});}});
+  app.use("/api",(request,response,next)=>{if(!authEnabled){next();return;}try{let required:"viewer"|"member"|"admin"="viewer";if(request.path.startsWith("/vault/")||request.path==="/usage/limits")required="admin";else if(request.path==="/providers"||request.path.startsWith("/openrouter/")||request.path.startsWith("/models")||request.path.startsWith("/limits"))required="member";else if(request.method!=="GET"&&!["/auth/logout","/auth/logout-all"].includes(request.path))required="member";security.authorize(userId(response),workspaceId(response),required);next();}catch{response.status(403).json({error:"Workspace access denied",requestId:response.locals.requestId});}});
 
   app.get("/api/providers", async (request, response) => {
     try {
@@ -138,7 +144,7 @@ export function createApp(dependencies: { conversations?: ConversationRepository
   app.get("/api/vault/accounts",(_request,response)=>response.json({accounts:security.listAccounts(userId(response),workspaceId(response))}));
   app.get("/api/audit-events",(request,response)=>{const parsed=z.object({limit:z.coerce.number().int().min(1).max(200).default(50)}).safeParse(request.query);if(!parsed.success){response.status(400).json({error:"Invalid audit pagination"});return;}try{response.json({events:security.auditEvents(userId(response),workspaceId(response),parsed.data.limit)});}catch{response.status(403).json({error:"Workspace access denied"});}});
   app.get("/api/settings",(_request,response)=>response.json({settings:security.settings(userId(response),workspaceId(response))}));
-  app.put("/api/settings",(request,response)=>{const routeId=z.string().trim().min(1).max(240).regex(/^[A-Za-z0-9_:\/.\-]+$/).nullable();const parsed=z.object({preferredChatAccountId:routeId,preferredCodingAccountId:routeId}).strict().safeParse(request.body);if(!parsed.success){response.status(400).json({error:"Invalid settings"});return;}try{response.json({settings:security.setSettings(userId(response),workspaceId(response),parsed.data)});}catch{response.status(400).json({error:"Invalid workspace route selection"});}});
+  app.put("/api/settings",(request,response)=>{const routeId=z.string().trim().min(1).max(240).regex(/^[A-Za-z0-9_:\/.@\-]+$/).nullable();const parsed=z.object({preferredChatAccountId:routeId,preferredCodingAccountId:routeId}).strict().safeParse(request.body);if(!parsed.success){response.status(400).json({error:"Invalid settings"});return;}try{response.json({settings:security.setSettings(userId(response),workspaceId(response),parsed.data)});}catch{response.status(400).json({error:"Invalid workspace route selection"});}});
   app.post("/api/vault/accounts",async(request,response)=>{const parsed=vaultCreateSchema.safeParse(request.body);if(!parsed.success){response.status(400).json({error:"Invalid provider account",details:parsed.error.flatten()});return;}try{if(parsed.data.provider==="openrouter")await validatedOpenRouterModel(parsed.data.model,"pool",parsed.data.apiKey);const account=security.createAccount(userId(response),workspaceId(response),parsed.data);security.audit(userId(response),"credential.created","provider_account",account.id,response.locals.requestId||"",{provider:account.provider},workspaceId(response));response.status(201).json({account});}catch{response.status(400).json({error:"Provider account could not be created"});}});
   app.patch("/api/vault/accounts/:id",async(request,response)=>{const parsed=vaultUpdateSchema.safeParse(request.body);if(!parsed.success){response.status(400).json({error:"Invalid provider account update"});return;}try{const existing=security.accountForUser(userId(response),workspaceId(response),request.params.id);if(!existing){response.status(404).json({error:"Provider account not found"});return;}if(existing.provider==="openrouter"&&parsed.data.model)await validatedOpenRouterModel(parsed.data.model,"pool",existing.apiKey);const account=security.updateAccount(userId(response),workspaceId(response),request.params.id,parsed.data);if(existing.provider==="openrouter"&&parsed.data.model)security.addAccountModel(userId(response),workspaceId(response),request.params.id,parsed.data.model);security.audit(userId(response),"credential.changed","provider_account",account!.id,response.locals.requestId||"",{fields:Object.keys(parsed.data)},workspaceId(response));response.json({account:security.listAccounts(userId(response),workspaceId(response)).find((item)=>item.id===request.params.id)});}catch{response.status(400).json({error:"Provider account could not be updated"});}});
   const vaultModelSchema=z.object({modelId:z.string().trim().min(3).max(240)}).strict();
@@ -161,6 +167,67 @@ export function createApp(dependencies: { conversations?: ConversationRepository
     const catalog = await getOpenRouterModelCatalog(true,controller.signal,openRouterDiscoveryKey(response));
     request.removeListener("aborted",cancel);response.removeListener("close",cancel);
     response.status(catalog.models.length ? 200 : 503).json(catalog);
+  });
+
+  app.get("/api/models", async (request, response) => {
+    const controller=new AbortController();const cancel=()=>controller.abort();request.once("aborted",cancel);response.once("close",cancel);
+    try {
+      const catalog = await getUnifiedModelCatalog(userProviderAccounts(response), { forceRefresh: false, signal: controller.signal });
+      response.json(catalog);
+    } catch {
+      response.status(502).json({ error: "Unified model discovery failed", models: [], providers: [], fetchedAt: null, stale: true });
+    } finally {
+      request.removeListener("aborted",cancel);response.removeListener("close",cancel);
+    }
+  });
+
+  app.post("/api/models/refresh", async (request, response) => {
+    const controller=new AbortController();const cancel=()=>controller.abort();request.once("aborted",cancel);response.once("close",cancel);
+    try {
+      const catalog = await getUnifiedModelCatalog(userProviderAccounts(response), { forceRefresh: true, signal: controller.signal });
+      response.json(catalog);
+    } catch {
+      response.status(502).json({ error: "Unified model discovery failed", models: [], providers: [], fetchedAt: null, stale: true });
+    } finally {
+      request.removeListener("aborted",cancel);response.removeListener("close",cancel);
+    }
+  });
+
+  async function buildLimitsResponse(request: express.Request, response: express.Response, forceRefresh: boolean) {
+    const controller=new AbortController();const cancel=()=>controller.abort();request.once("aborted",cancel);response.once("close",cancel);
+    try {
+      const accounts = userProviderAccounts(response);
+      const tracker = activeLimitsTracker(response);
+      const shouldProbeOllama = accounts.some((account) => account.provider === "ollama")
+        || (process.env.OLLAMA_ENABLED !== "false" && (Boolean(process.env.OLLAMA_BASE_URL?.trim()) || process.env.NODE_TEST_CONTEXT === undefined));
+      const ollamaAccount = accounts.find((account) => account.provider === "ollama");
+      const [ollamaResult] = await Promise.all([
+        shouldProbeOllama ? discoverOllamaStatus(ollamaAccount?.baseUrl, controller.signal) : Promise.resolve({ online: false, models: [], loadedModels: [], status: { provider: "ollama" as const, status: "offline" as const, modelCount: 0, fetchedAt: null } }),
+        tracker.refreshLiveKeyInfo(accounts, workspaceId(response), forceRefresh, controller.signal),
+      ]);
+      const effectiveAccounts = !ollamaAccount && shouldProbeOllama
+        ? [...accounts, { id: "ollama-local", keyId: "local:ollama", label: "Local Ollama", source: "local" as const, provider: "ollama" as const, apiKey: "ollama-local", model: ollamaResult.models[0]?.modelId || "llama3.2", priority: 999, enabled: true, baseUrl: (process.env.OLLAMA_BASE_URL?.trim() || defaultProviderBaseUrls.ollama!).replace(/\/+$/, "") }]
+        : accounts;
+      response.json(tracker.snapshot(effectiveAccounts, { workspaceId: workspaceId(response), ollamaOnline: ollamaResult.online }));
+    } finally {
+      request.removeListener("aborted",cancel);response.removeListener("close",cancel);
+    }
+  }
+
+  app.get("/api/limits", async (request, response) => {
+    await buildLimitsResponse(request, response, false);
+  });
+
+  app.post("/api/limits/refresh", async (request, response) => {
+    await buildLimitsResponse(request, response, true);
+  });
+
+  app.post("/api/limits/:keyId/reset", async (request, response) => {
+    const keyId = String(request.params.keyId || "").trim();
+    if (!keyId || keyId.length > 200) { response.status(400).json({ error: "Invalid key ID" }); return; }
+    const tracker = activeLimitsTracker(response);
+    tracker.clearCooldown(keyId);
+    await buildLimitsResponse(request, response, false);
   });
 
   app.get("/api/usage", (request, response) => {
@@ -263,12 +330,13 @@ export function createApp(dependencies: { conversations?: ConversationRepository
       return;
     }
 
+    const tracker = activeLimitsTracker(response);
     let accounts;
-    try { accounts = await routingAccounts("chat", parsed.data.preferredAccountId, userProviderAccounts(response)); }
+    try { accounts = await routingAccounts("chat", parsed.data.preferredAccountId, userProviderAccounts(response), tracker, { escalateToGemini: parsed.data.escalateToGemini }); }
     catch (error) { response.status(400).json({ error: error instanceof Error ? error.message : "Invalid model route" }); return; }
     const startedAt = Date.now();
     try {
-      const routed = await routeChat(accounts, parsed.data);
+      const routed = await routeChat(accounts, parsed.data, tracker, workspaceId(response));
       const latencyMs = Date.now() - startedAt;
       recordRequest(true, latencyMs, routed.attempts.length);
       if (authEnabled) security.recordUsage({ userId: userId(response),workspaceId:workspaceId(response), requestId: response.locals.requestId || randomUUID(), kind: "chat", provider: routed.result.provider, model: routed.result.model, accountId: routed.result.accountId, status: "success", latencyMs, failoverAttempts: routed.attempts.length, ...routed.result.usage, ...await verifiedUsageCost(routed.result) });
@@ -312,11 +380,18 @@ export function createApp(dependencies: { conversations?: ConversationRepository
     response.once("close", abort);
     let persistenceWorkspaceId:string|null=null;
     if(parsed.data.conversationId&&parsed.data.userMessageId&&parsed.data.assistantMessageId){const last=parsed.data.messages.at(-1);if(last?.role!=="user"){activeGenerations.delete(generationId);removeDisconnectListeners();response.status(400).json({error:"The persisted chat request must end with a user message"});return;}try{persistenceWorkspaceId=await conversationWorkspace(response);const created=await conversations.beginGeneration(persistenceWorkspaceId,{id:generationId,conversationId:parsed.data.conversationId,userMessage:{id:parsed.data.userMessageId,content:last.content,createdAt:new Date().toISOString()},assistantMessageId:parsed.data.assistantMessageId,routingMode:parsed.data.preferredAccountId?"manual":"automatic",preferredAccountId:parsed.data.preferredAccountId});if(!created){activeGenerations.delete(generationId);removeDisconnectListeners();response.status(404).json({error:"Conversation not found"});return;}}catch{activeGenerations.delete(generationId);removeDisconnectListeners();response.status(503).json({error:"Conversation database unavailable"});return;}}
+    const tracker = activeLimitsTracker(response);
+    const configured = userProviderAccounts(response);
     let accounts;
-    try { accounts = await routingAccounts("chat", parsed.data.preferredAccountId, userProviderAccounts(response)); }
+    try { accounts = await routingAccounts("chat", parsed.data.preferredAccountId, configured, tracker, { escalateToGemini: parsed.data.escalateToGemini }); }
     catch (error) { activeGenerations.delete(generationId);removeDisconnectListeners(); if (!response.destroyed) response.status(400).json({ error: error instanceof Error ? error.message : "Invalid model route" }); return; }
     if (controller.signal.aborted) { activeGenerations.delete(generationId);removeDisconnectListeners(); return; }
-    if (!accounts.length) { activeGenerations.delete(generationId);removeDisconnectListeners(); response.status(503).json({ error: "No provider accounts are configured" }); return; }
+    if (!accounts.length) {
+      activeGenerations.delete(generationId);removeDisconnectListeners();
+      const geminiOnly = configured.length > 0 && configured.every((account) => account.provider === "gemini") && !parsed.data.escalateToGemini;
+      response.status(503).json({ error: geminiOnly ? "Gemini credits are protected by default. Enable 'Escalate to Gemini' or configure a free/local route." : "No provider accounts are configured" });
+      return;
+    }
 
     response.status(200);
     response.setHeader("content-type", "text/event-stream; charset=utf-8");
@@ -342,7 +417,7 @@ export function createApp(dependencies: { conversations?: ConversationRepository
         },
         onFailover: async(failed) => {if(persistenceWorkspaceId&&activeAttempt)await conversations.recordRouteAttempt(persistenceWorkspaceId,generationId,{provider:activeAttempt.provider,accountId:activeAttempt.accountId,model:activeAttempt.model,position:activeAttempt.position,status:"failed",errorCategory:safeErrorCategory(failed.status),httpStatus:failed.status,latencyMs:Date.now()-activeAttempt.startedMs,startedAt:activeAttempt.startedAt,completedAt:new Date().toISOString()});send("route_failed", { provider: failed.provider, accountId: failed.accountId, status: failed.status, reason: failed.reason });},
         onToken: (text) => {partialText+=text;scheduleCheckpoint();send("token_delta", { text });},
-      });
+      }, undefined, undefined, tracker, workspaceId(response));
       const latencyMs = Date.now() - startedAt;
       const route = { provider: routed.result.provider, accountId: routed.result.accountId, model: routed.result.model, failedAttempts: routed.attempts.length, latencyMs };
       recordRequest(true, latencyMs, routed.attempts.length);
@@ -381,15 +456,16 @@ export function createApp(dependencies: { conversations?: ConversationRepository
       response.status(400).json({ error: "Invalid comparison request", details: parsed.error.flatten() });
       return;
     }
+    const tracker = activeLimitsTracker(response);
     let accounts;
-    try { accounts = await routingAccounts("chat", parsed.data.preferredAccountId, userProviderAccounts(response)); }
+    try { accounts = await routingAccounts("chat", parsed.data.preferredAccountId, userProviderAccounts(response), tracker, { escalateToGemini: parsed.data.escalateToGemini }); }
     catch (error) { response.status(400).json({ error: error instanceof Error ? error.message : "Invalid model route" }); return; }
     if (!accounts.length) {
       response.status(503).json({ error: "No provider accounts are configured", results: [] });
       return;
     }
     const startedAt = Date.now();
-    const results = await compareChat(accounts, parsed.data);
+    const results = await compareChat(accounts, parsed.data, tracker, workspaceId(response));
     const successCount = results.filter((item) => item.ok).length;
     recordRequest(successCount > 0, Date.now() - startedAt, results.length - successCount);
     if (authEnabled) for (const result of results) security.recordUsage({ userId: userId(response),workspaceId:workspaceId(response), requestId: response.locals.requestId || randomUUID(), kind: "compare", provider: result.provider, model: result.model, accountId: result.accountId, status: result.ok ? "success" : "failure", errorCategory: result.ok ? undefined : "provider_error", latencyMs: result.latencyMs, failoverAttempts: 0, ...(result.ok ? result.usage : {}), ...(result.ok ? await verifiedUsageCost(result) : {}) });
@@ -402,8 +478,9 @@ export function createApp(dependencies: { conversations?: ConversationRepository
       response.status(400).json({ error: "Invalid coding-agent task", details: parsed.error.flatten() });
       return;
     }
+    const tracker = activeLimitsTracker(response);
     let accounts;
-    try { accounts = await routingAccounts("coding", parsed.data.preferredAccountId, userProviderAccounts(response)); }
+    try { accounts = await routingAccounts("coding", parsed.data.preferredAccountId, userProviderAccounts(response), tracker, { escalateToGemini: parsed.data.escalateToGemini }); }
     catch (error) { response.status(error instanceof UnsupportedModelError ? 400 : 502).json({ error: error instanceof Error ? error.message : "Coding model discovery failed" }); return; }
     if (!accounts.length) {
       response.status(503).json({ error: "No provider accounts are configured" });
@@ -412,7 +489,7 @@ export function createApp(dependencies: { conversations?: ConversationRepository
     const startedAt = Date.now();
     try {
       const snapshot = await repositorySnapshot(userWorkspace(response));
-      const routed = await routeChat(accounts, { ...codingAgentPrompt(parsed.data.task, snapshot), preferredAccountId: parsed.data.preferredAccountId });
+      const routed = await routeChat(accounts, { ...codingAgentPrompt(parsed.data.task, snapshot), preferredAccountId: parsed.data.preferredAccountId, escalateToGemini: parsed.data.escalateToGemini }, tracker, workspaceId(response));
       const structured = parseAgentProposal(routed.result.text);
       const proposal = await createProposal(snapshot.root, structured, workspacePrincipal(response));
       const git = await gitWorkspaceStatus(snapshot.root);
