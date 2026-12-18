@@ -49,6 +49,8 @@ export interface ChatMessage {
 export interface ChatRequest {
   messages: ChatMessage[];
   temperature?: number;
+  maxTokens?: number;
+  jsonMode?: boolean;
   preferredAccountId?: string;
   escalateToGemini?: boolean;
 }

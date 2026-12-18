@@ -631,14 +631,23 @@ test("coding agent prioritizes strong coding models, fails over on invalid propo
   process.env.OLLAMA_ENABLED = "false";
   resetUnifiedModelCatalogCacheForTests();
 
-  const codingDispatched: string[] = [];
+  const codingDispatched: Array<{ route: string; maxTokens?: number }> = [];
   let localBaseUrl = "";
 
   try {
-    // Priority check: qwen2.5-coder-32b-instruct ranks ahead of tiny allam-2-7b for coding even though Groq has lower base priority (10 < 30)
-    const codingOpts = await providerOptions("coding");
+    // Priority check: strong 32B cloud coder ranks ahead of local 7B Ollama and tiny allam-2-7b for coding tasks
+    const codingOpts = await providerOptions("coding", [
+      { id: "ollama-local", keyId: "local:ollama", label: "Local Ollama", source: "local", provider: "ollama", apiKey: "ollama-local", model: "qwen2.5-coder:7b", priority: 5, enabled: true },
+      { id: "groq-default", keyId: "env:groq:default", label: "groq", source: "env", provider: "groq", apiKey: "gsk_test", model: "allam-2-7b", priority: 10, enabled: true },
+      { id: "cloudflare-default", keyId: "env:cloudflare:default", label: "cloudflare", source: "env", provider: "cloudflare", apiKey: "cf_test", model: "@cf/qwen/qwen2.5-coder-32b-instruct", priority: 30, enabled: true },
+    ]);
+    assert.deepEqual(codingOpts.map((item) => item.model), [
+      "@cf/qwen/qwen2.5-coder-32b-instruct",
+      "qwen2.5-coder:7b",
+      "allam-2-7b",
+    ]);
+
     const codingRouteModels = (await routingAccounts("coding")).map((item) => item.model);
-    assert.equal(codingOpts[0]?.model, "@cf/qwen/qwen2.5-coder-32b-instruct");
     assert.equal(codingRouteModels[0], "@cf/qwen/qwen2.5-coder-32b-instruct");
     assert.equal(codingRouteModels[1], "allam-2-7b");
 
@@ -653,8 +662,11 @@ test("coding agent prioritizes strong coding models, fails over on invalid propo
       globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (url.startsWith(localBaseUrl)) return originalFetch(input, init);
-        const payload = init?.body ? (JSON.parse(String(init.body)) as { model?: string }) : {};
-        codingDispatched.push(`${url.includes("cloudflare") ? "cloudflare" : "groq"}:${payload.model || ""}`);
+        const payload = init?.body ? (JSON.parse(String(init.body)) as { model?: string; max_tokens?: number }) : {};
+        codingDispatched.push({
+          route: `${url.includes("cloudflare") ? "cloudflare" : "groq"}:${payload.model || ""}`,
+          maxTokens: payload.max_tokens,
+        });
         if (url.includes("cloudflare")) {
           // 1st coding model returns unstructured prose with HTTP 200
           return new Response(
@@ -698,8 +710,8 @@ test("coding agent prioritizes strong coding models, fails over on invalid propo
       assert.equal(body.git.isRepository, true);
       assert.equal(body.git.branch, "main");
       assert.deepEqual(codingDispatched, [
-        "cloudflare:@cf/qwen/qwen2.5-coder-32b-instruct",
-        "groq:allam-2-7b",
+        { route: "cloudflare:@cf/qwen/qwen2.5-coder-32b-instruct", maxTokens: 4096 },
+        { route: "groq:allam-2-7b", maxTokens: 4096 },
       ]);
     });
   } finally {

@@ -475,6 +475,10 @@ export async function compareChat(
     | { ok: true; provider: ProviderName; accountId: string; model: string; text: string; usage?: ProviderResult["usage"]; finishReason?: string; latencyMs: number }
     | { ok: false; provider: ProviderName; accountId: string; model: string; latencyMs: number; status?: number; reason: string };
 
+  const compareRequest: ChatRequest = {
+    ...request,
+    maxTokens: request.maxTokens ?? 1536,
+  };
   const attemptOne = async (account: ProviderAccount): Promise<{ outcome: SlotOutcome; retryableSlotFailure: boolean }> => {
     const blockedReason = preDispatchPaidBlockReason(account);
     if (blockedReason) {
@@ -511,7 +515,7 @@ export async function compareChat(
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
     const startedAt = Date.now();
     try {
-      const result = await executeProvider(account, request, controller.signal);
+      const result = await executeProvider(account, compareRequest, controller.signal);
       const latencyMs = Date.now() - startedAt;
       recordProviderAttempt(account.provider, true, latencyMs);
       tracker.recordSuccess(account, result, workspaceId);

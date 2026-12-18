@@ -554,6 +554,7 @@ export function createApp(dependencies: { conversations?: ConversationRepository
             provider: candidateResult.result.provider,
             model: candidateResult.result.model,
             requestId: response.locals.requestId,
+            finishReason: candidateResult.result.finishReason,
           });
           routed = candidateResult;
           break;

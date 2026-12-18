@@ -131,12 +131,28 @@ function assertOk(response: Response, body: unknown, capturedHeaders?: RateLimit
   );
 }
 
+function resolvedMaxTokens(account: ProviderAccount, request: ChatRequest): number | undefined {
+  if (typeof request.maxTokens === "number" && Number.isFinite(request.maxTokens) && request.maxTokens > 0) {
+    return Math.round(request.maxTokens);
+  }
+  if (account.provider === "cloudflare") return 2048;
+  return undefined;
+}
+
 async function openAi(account: ProviderAccount, request: ChatRequest, signal: AbortSignal): Promise<Generated> {
+  const maxTokens = resolvedMaxTokens(account, request);
+  const useJsonFormat = Boolean(request.jsonMode && account.provider === "ollama");
   const response = await fetch(openAiChatUrl(account), {
     method: "POST",
     signal,
     headers: openAiHeaders(account),
-    body: JSON.stringify({ model: account.model, messages: request.messages, temperature: request.temperature ?? 0.7 }),
+    body: JSON.stringify({
+      model: account.model,
+      messages: request.messages,
+      temperature: request.temperature ?? 0.7,
+      ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+      ...(useJsonFormat ? { response_format: { type: "json_object" } } : {}),
+    }),
   });
   const capturedHeaders = extractRateLimitHeaders(response.headers);
   const body = await jsonResponse(response);
@@ -159,12 +175,19 @@ function geminiPayload(modelId: string, request: ChatRequest) {
   const contents = !supportsSystemInstruction && system && rawContents.length
     ? [{ ...rawContents[0], parts: [{ text: `${system}\n\n${rawContents[0].parts[0].text}` }] }, ...rawContents.slice(1)]
     : rawContents;
+  const maxTokens = typeof request.maxTokens === "number" && Number.isFinite(request.maxTokens) && request.maxTokens > 0
+    ? Math.round(request.maxTokens)
+    : undefined;
   return {
     normalizedModel,
     body: {
       contents,
       ...(supportsSystemInstruction && system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
-      generationConfig: { temperature: request.temperature ?? 0.7 },
+      generationConfig: {
+        temperature: request.temperature ?? 0.7,
+        ...(maxTokens !== undefined ? { maxOutputTokens: maxTokens } : {}),
+        ...(request.jsonMode && supportsSystemInstruction ? { responseMimeType: "application/json" } : {}),
+      },
     },
   };
 }
@@ -200,7 +223,7 @@ async function anthropic(account: ProviderAccount, request: ChatRequest, signal:
       "x-api-key": account.apiKey,
       "anthropic-version": "2023-06-01",
     },
-    body: JSON.stringify({ model: account.model, max_tokens: 4096, system: system || undefined, messages, temperature: request.temperature ?? 0.7 }),
+    body: JSON.stringify({ model: account.model, max_tokens: request.maxTokens ?? 4096, system: system || undefined, messages, temperature: request.temperature ?? 0.7 }),
   });
   const capturedHeaders = extractRateLimitHeaders(response.headers);
   const body = await jsonResponse(response);
@@ -257,10 +280,20 @@ async function assertStreamingOk(response: Response, capturedHeaders?: RateLimit
 
 async function streamOpenAi(account: ProviderAccount, request: ChatRequest, signal: AbortSignal, callbacks: ProviderStreamCallbacks): Promise<Generated> {
   const omitStreamOptions = account.provider === "groq" || account.provider === "mistral" || account.provider === "cloudflare";
+  const maxTokens = resolvedMaxTokens(account, request);
+  const useJsonFormat = Boolean(request.jsonMode && account.provider === "ollama");
   const response = await fetch(openAiChatUrl(account), {
     method: "POST", signal,
     headers: openAiHeaders(account),
-    body: JSON.stringify({ model: account.model, messages: request.messages, temperature: request.temperature ?? 0.7, stream: true, ...(omitStreamOptions ? {} : { stream_options: { include_usage: true } }) }),
+    body: JSON.stringify({
+      model: account.model,
+      messages: request.messages,
+      temperature: request.temperature ?? 0.7,
+      stream: true,
+      ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+      ...(useJsonFormat ? { response_format: { type: "json_object" } } : {}),
+      ...(omitStreamOptions ? {} : { stream_options: { include_usage: true } }),
+    }),
   });
   const capturedHeaders = extractRateLimitHeaders(response.headers);
   await assertStreamingOk(response, capturedHeaders);
@@ -321,7 +354,7 @@ async function streamAnthropic(account: ProviderAccount, request: ChatRequest, s
   const response = await fetch((account.baseUrl || "https://api.anthropic.com") + "/v1/messages", {
     method: "POST", signal,
     headers: { "content-type": "application/json", "x-api-key": account.apiKey, "anthropic-version": "2023-06-01" },
-    body: JSON.stringify({ model: account.model, max_tokens: 4096, system: system || undefined, messages, temperature: request.temperature ?? 0.7, stream: true }),
+    body: JSON.stringify({ model: account.model, max_tokens: request.maxTokens ?? 4096, system: system || undefined, messages, temperature: request.temperature ?? 0.7, stream: true }),
   });
   const capturedHeaders = extractRateLimitHeaders(response.headers);
   await assertStreamingOk(response, capturedHeaders);

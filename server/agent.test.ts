@@ -81,3 +81,41 @@ test("parseAgentProposal extracts JSON cleanly from <think> blocks, markdown fen
     console.warn = originalWarn;
   }
 });
+
+test("parseAgentProposal accepts missing commands, normalizes operation aliases, repairs unescaped newlines, and logs truncation details", () => {
+  const minimal = parseAgentProposal(JSON.stringify({
+    summary: "Update README without commands array",
+    changes: [{ path: "./README.md", operation: "modify", content: "# FATE AI\n" }],
+    notes: "Extra field ignored",
+  }));
+  assert.equal(minimal.summary, "Update README without commands array");
+  assert.equal(minimal.changes[0]?.path, "README.md");
+  assert.equal(minimal.changes[0]?.operation, "update");
+  assert.deepEqual(minimal.suggestedCommands, []);
+
+  // Literal unescaped newlines inside JSON string values (common in raw model output)
+  const rawLiteralNewlines = `\`\`\`json\n{"summary":"Multi line readme","changes":[{"path":"README.md","operation":"add","content":"# Title\n\nLine two"}]}\n\`\`\``;
+  const repaired = parseAgentProposal(rawLiteralNewlines);
+  assert.equal(repaired.changes[0]?.operation, "create");
+  assert.equal(repaired.changes[0]?.content, "# Title\n\nLine two");
+
+  const originalWarn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args: unknown[]) => warnings.push(args.map((a) => String(a)).join(" "));
+  try {
+    const truncated = `{ "summary": "Cut off mid content", "changes": [ { "path": "README.md", "operation": "update", "content": "# FATE AI\\n\\nTruncated mid sentence`;
+    assert.throws(
+      () => parseAgentProposal(truncated, { provider: "cloudflare", model: "@cf/qwen/qwen2.5-coder-32b-instruct", finishReason: "length" }),
+      /structured proposal/,
+    );
+    const entry = JSON.parse(warnings[0]) as Record<string, unknown>;
+    assert.equal(entry.event, "agent_proposal_parse_error");
+    assert.equal(entry.parseStage, "json_extract");
+    assert.equal(entry.finishReason, "length");
+    assert.equal(entry.outputLength, truncated.length);
+    assert.ok(typeof entry.validationError === "string" && entry.validationError.length > 0);
+    assert.ok(typeof entry.outputTail === "string" && entry.outputTail.includes("Truncated mid sentence"));
+  } finally {
+    console.warn = originalWarn;
+  }
+});
