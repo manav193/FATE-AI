@@ -244,7 +244,7 @@ export async function fetchOpenRouterKeyInfo(apiKey: string, signal?: AbortSigna
       usage: nullableNumber(data.usage),
       usageDaily: nullableNumber(data.usage_daily),
       isFreeTier: typeof data.is_free_tier === "boolean" ? data.is_free_tier : null,
-      rateLimitRequests: nullableNumber(rateLimit?.requests),
+      rateLimitRequests: (nullableNumber(rateLimit?.requests) ?? 0) > 0 ? nullableNumber(rateLimit?.requests) : null,
       rateLimitInterval: typeof rateLimit?.interval === "string" ? rateLimit.interval : null,
       fetchedAt: new Date().toISOString(),
     };
@@ -678,7 +678,8 @@ export class LimitsTracker {
         status = "healthy";
       }
 
-      const rpmLimit = state.headers?.limitRequests ?? state.rpmLimit ?? (state.liveInfo?.rateLimitRequests ?? null);
+      const liveRpmLimit = state.liveInfo && state.liveInfo.rateLimitRequests !== null && state.liveInfo.rateLimitRequests > 0 ? state.liveInfo.rateLimitRequests : null;
+      const rpmLimit = state.headers?.limitRequests ?? state.rpmLimit ?? liveRpmLimit;
       const rpdLimit = state.rpdLimit ?? null;
       const tpmLimit = state.headers?.limitTokens ?? state.tpmLimit ?? null;
 

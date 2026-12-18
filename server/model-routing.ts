@@ -8,7 +8,7 @@ export class UnsupportedModelError extends Error {}
 
 const SAFE_DISCOVERED_MODEL_ID = /^[A-Za-z0-9@][A-Za-z0-9._:/+-]{0,200}$/;
 const MAX_DYNAMIC_MODELS_PER_PROVIDER = 3;
-const MAX_DROPDOWN_MODELS_PER_PROVIDER = 6;
+const MAX_DROPDOWN_MODELS_PER_PROVIDER = 25;
 
 export function isUltraLargeSlowModel(modelId: string): boolean {
   const lower = modelId.toLowerCase();
