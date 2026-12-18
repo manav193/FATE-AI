@@ -102,13 +102,13 @@ test("a selected discovered model is routed first while available configured fal
   process.env.OPENROUTER_API_KEY = "test-openrouter-key";
   process.env.OPENROUTER_MODELS = "manual/fallback-chat:free,manual/removed-chat:free";
   globalThis.fetch = async (input) => new Response(JSON.stringify({ data: String(input).includes("category=programming") ? [] : [
-    { id: "vendor/live-chat", name: "Live Chat", context_length: 32000, architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0" }, supported_parameters: [] },
+    { id: "vendor/live-chat:free", name: "Live Chat", context_length: 32000, architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0" }, supported_parameters: [] },
     { id: "manual/fallback-chat:free", architecture: { input_modalities: ["text"], output_modalities: ["text"] }, pricing: { prompt: "0", completion: "0" } },
   ] }), { status: 200 });
-  const selectedId = openRouterModelAccountPrefix + "vendor/live-chat";
+  const selectedId = openRouterModelAccountPrefix + "vendor/live-chat:free";
   const accounts = await routingAccounts("chat", selectedId);
   assert.equal(accounts[0].id, selectedId);
-  assert.equal(accounts[0].model, "vendor/live-chat");
+  assert.equal(accounts[0].model, "vendor/live-chat:free");
   assert.equal(accounts.some((account) => account.model === "manual/fallback-chat:free"), true);
   assert.equal(accounts.some((account) => account.model === "manual/removed-chat:free"), false);
 }));

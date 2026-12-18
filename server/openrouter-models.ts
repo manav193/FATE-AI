@@ -100,18 +100,20 @@ export function normalizeOpenRouterModel(model: OpenRouterModelPayload, programm
   if (typeof model.id !== "string" || !model.id.trim()) return null;
   const id = model.id.trim();
   if (id.length > 240 || !MODEL_ID_PATTERN.test(id)) return null;
+  const capabilities = classifyOpenRouterModel(model, programmingIds);
   const rawPricingEntries = Object.values(model.pricing ?? {}).filter((value) => value !== undefined && value !== null);
   const parsedPrices = rawPricingEntries.map(numericPrice);
   const allPricesZero = rawPricingEntries.length > 0 && parsedPrices.every((value) => value === 0);
   const prompt = numericPrice(model.pricing?.prompt);
   const completion = numericPrice(model.pricing?.completion);
-  const free = prompt === 0 && completion === 0 && allPricesZero;
+  const freeTierId = id.endsWith(":free") || id === "openrouter/free";
+  const free = freeTierId && prompt === 0 && completion === 0 && allPricesZero && capabilities.includes("chat");
   const expirationDate = typeof model.expiration_date === "string" ? model.expiration_date : null;
   return {
     id,
     name: typeof model.name === "string" && model.name.trim() ? model.name.trim() : id,
     description: typeof model.description === "string" ? model.description.slice(0, 500) : "",
-    capabilities: classifyOpenRouterModel(model, programmingIds),
+    capabilities,
     contextLength: typeof model.context_length === "number" && Number.isFinite(model.context_length) ? Math.max(0, model.context_length) : 0,
     inputModalities: strings(model.architecture?.input_modalities),
     outputModalities: strings(model.architecture?.output_modalities),
@@ -200,14 +202,22 @@ export async function getOpenRouterModelCatalog(forceRefresh = false,signal?:Abo
   return refreshPromise;
 }
 
-export async function validatedOpenRouterModel(modelId:string,usage:"chat"|"coding"|"pool"="pool",apiKeyOverride?:string){
+export async function validatedOpenRouterModel(modelId:string,usage:"chat"|"coding"|"pool"="pool",apiKeyOverride?:string,requireFree=false){
   if(!MODEL_ID_PATTERN.test(modelId)||modelId.length>240)throw new Error("Invalid OpenRouter model ID");
   const catalog=await getOpenRouterModelCatalog(false,undefined,apiKeyOverride);const model=catalog.models.find((item)=>item.id===modelId);
   if(!model)throw new Error("OpenRouter model is not present in the server registry");
   if(!model.available&&model.source!=="configured")throw new Error("OpenRouter model is unavailable");
+  if(requireFree&&!model.free)throw new Error("Only verified free OpenRouter models are allowed");
   const compatible=model.capabilities.includes("chat")&&(usage!=="coding"||model.outputModalities.every((item)=>item==="text"));
   if(!compatible)throw new Error(`OpenRouter model is not ${usage==="coding"?"Coding Agent":"chat"}-compatible`);
   return model;
+}
+
+export function isOpenRouterModelVerifiedFreeInCache(modelId: string): boolean | null {
+  if (!cached) return null;
+  const entry = cached.models.find((item) => item.id === modelId);
+  if (!entry) return false;
+  return Boolean(entry.free && entry.available);
 }
 
 export function markOpenRouterModelUnavailable(modelId: string): boolean {

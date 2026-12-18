@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { defaultProviderBaseUrls, discoveryCacheTtlMs, modelRefreshIntervalMs, ollamaDiscoveryTimeoutMs } from "./config";
+import { defaultProviderBaseUrls, discoveryCacheTtlMs, modelRefreshIntervalMs, ollamaDiscoveryTimeoutMs, providerModelShortlist } from "./config";
 import { keyIdForAccount } from "./limits-tracker";
-import { getOpenRouterModelCatalog, markOpenRouterModelNonFree, markOpenRouterModelUnavailable, openRouterModelAccountPrefix, type ModelCapability } from "./openrouter-models";
+import { getOpenRouterModelCatalog, isOpenRouterModelVerifiedFreeInCache, markOpenRouterModelNonFree, markOpenRouterModelUnavailable, openRouterModelAccountPrefix, type ModelCapability } from "./openrouter-models";
+import type { SecurityStore } from "./security-store";
 import type { ProviderAccount, ProviderName } from "./types";
 
 export const discoveredModelAccountPrefix = "discover:";
@@ -48,6 +49,7 @@ export interface ProviderDiscoveryStatus {
 export interface UnifiedModelCatalog {
   models: UnifiedCatalogModel[];
   providers: ProviderDiscoveryStatus[];
+  excludedPaidCount?: number;
   fetchedAt: string | null;
   stale: boolean;
 }
@@ -63,8 +65,32 @@ let lastGoodOllamaSnapshot: { online: boolean; models: UnifiedCatalogModel[]; lo
 const unavailableModels = new Map<string, number>();
 const nonFreeModels = new Map<string, number>();
 const lastThrottledRefreshAt = new Map<ProviderName, number>();
-const MODEL_UNAVAILABLE_TTL_MS = 5 * 60_000;
-const MODEL_NON_FREE_TTL_MS = 60 * 60_000;
+let blockedModelsStore: SecurityStore | null = null;
+const MODEL_UNAVAILABLE_TTL_MS = 24 * 60 * 60_000;
+const MODEL_NON_FREE_TTL_MS = 24 * 60 * 60_000;
+
+export function syncBlockedPaidModelsStore(store: SecurityStore | null) {
+  blockedModelsStore = store;
+  if (!store) return;
+  try {
+    const persisted = store.listBlockedPaidModels();
+    for (const row of persisted) {
+      const expiresAt = Date.parse(row.expiresAt);
+      if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) continue;
+      if (row.blockType === "unavailable") {
+        unavailableModels.set(unavailableKey(row.provider, row.modelId), expiresAt);
+        if (row.provider === "openrouter") {
+          markOpenRouterModelUnavailable(row.modelId);
+        }
+      } else {
+        nonFreeModels.set(`${row.provider}:${row.keyId ?? "*"}:${row.modelId}`, expiresAt);
+        if (row.provider === "openrouter") {
+          markOpenRouterModelNonFree(row.modelId);
+        }
+      }
+    }
+  } catch { /* Ignore hydration error when DB is mocked/closed */ }
+}
 const THROTTLED_REFRESH_MIN_INTERVAL_MS = 30_000;
 let catalogRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let catalogStartupTimer: ReturnType<typeof setTimeout> | null = null;
@@ -113,7 +139,7 @@ function applyUnavailableOverlay(models: UnifiedCatalogModel[]): UnifiedCatalogM
 }
 
 function unavailableTtlMs(): number {
-  return Math.max(5 * 60_000, modelRefreshIntervalMs());
+  return Math.max(MODEL_UNAVAILABLE_TTL_MS, modelRefreshIntervalMs());
 }
 
 function clearUnavailableForProvider(provider: ProviderName) {
@@ -142,11 +168,11 @@ function openAiModelsUrl(baseUrl: string): string {
 
 function classifyByName(id: string): ModelCapability[] {
   const lower = id.toLowerCase();
-  if (/(?:embed|embedding|text-embedding|nomic-embed|bge-|mxbai-embed)/.test(lower)) return ["embedding"];
+  if (/(?:embed|embedding|text-embedding|nomic-embed|bge-|mxbai-embed|nvclip)/.test(lower)) return ["embedding"];
   if (/rerank/.test(lower)) return ["reranking"];
-  if (/(?:moderation|omni-moderation|llama-guard|shield)/.test(lower)) return ["moderation"];
-  if (/(?:dall-e|imagen|flux|stable-diffusion|image-gen)/.test(lower)) return ["image-generation"];
-  if (/(?:whisper|transcribe|tts-1|-tts\b|audio-preview)/.test(lower)) return [];
+  if (/(?:moderation|omni-moderation|llama-guard|nemoguard|safety-guard|guard|shield)/.test(lower)) return ["moderation"];
+  if (/(?:dall-e|imagen|flux|stable-diffusion|image-gen|nano-banana|-image\b)/.test(lower)) return ["image-generation"];
+  if (/(?:whisper|transcribe|tts-1|-tts\b|audio-preview|gliner|pii|video-detector|riva-translate|translate|decider|calibration|cosmos-reason|phonellm|retriever|reward)/.test(lower)) return [];
 
   const caps: ModelCapability[] = ["chat", "coding"];
   if (/(?:vision|vl\b|4o|gemini-1\.5|gemini-2|gemini-3|claude-3|claude-sonnet-4|claude-opus-4|pixtral|llava|minicpm-v|qwen2\.5-vl|qwen3-vl)/.test(lower)) {
@@ -175,7 +201,7 @@ async function fetchJsonWithTimeout(url: string, headers: Record<string, string>
   }
 }
 
-function isFreePoolProvider(provider: ProviderName): boolean {
+export function isFreePoolProvider(provider: ProviderName): boolean {
   return provider === "ollama"
     || provider === "groq"
     || provider === "cloudflare"
@@ -186,7 +212,7 @@ function isFreePoolProvider(provider: ProviderName): boolean {
     || provider === "gemini";
 }
 
-function defaultPricingLabel(provider: ProviderName): string {
+export function defaultPricingLabel(provider: ProviderName): string {
   if (provider === "ollama") return "Unlimited (local)";
   if (provider === "cloudflare") return "Free tier (10,000 neurons/day cap)";
   if (isFreePoolProvider(provider)) return "Free tier (Estimated / Header-tracked)";
@@ -195,7 +221,13 @@ function defaultPricingLabel(provider: ProviderName): string {
 
 function inspectModelBillingMetadata(item: Record<string, unknown>, descriptionText = ""): { explicitFree: boolean; explicitPaid: boolean } {
   let explicitFree = item.free === true;
-  let explicitPaid = item.free === false;
+  let explicitPaid = item.free === false
+    || item.billing_required === true
+    || item.paid === true
+    || item.paid_only === true
+    || item.requires_billing === true
+    || item.is_paid === true
+    || item.enterprise_only === true;
 
   const pricing = item.pricing;
   if (pricing && typeof pricing === "object" && !Array.isArray(pricing)) {
@@ -211,10 +243,12 @@ function inspectModelBillingMetadata(item: Record<string, unknown>, descriptionT
     .filter((v): v is string => typeof v === "string")
     .join(" ")
     .toLowerCase();
-  if (/(?:billing required|paid[-_\s]?(?:plan|tier|only)|enterprise[-_\s]?only|requires? (?:upgrade|credits|billing)|subscription[-_\s]?only)/.test(tierText)) {
+  if (/(?:billing[-_\s]?required|paid[-_\s]?(?:plan|tier|only)|enterprise[-_\s]?only|requires? (?:upgrade|credits|billing)|subscription[-_\s]?only)/.test(tierText)) {
     explicitPaid = true;
-  } else if (typeof item.tier === "string" && item.tier.toLowerCase() === "free") {
-    explicitFree = true;
+  } else if (typeof item.tier === "string") {
+    const t = item.tier.toLowerCase().trim();
+    if (t === "free") explicitFree = true;
+    else if (t === "paid" || t === "pro" || t === "enterprise" || t === "billed") explicitPaid = true;
   }
 
   return { explicitFree, explicitPaid };
@@ -269,7 +303,10 @@ function errorSummary(error: unknown, fallback: string): string {
 function isExcludedGeminiModel(modelId: string, description: string): boolean {
   const idLower = modelId.toLowerCase();
   const descLower = description.toLowerCase();
-  if (/(?:^|[-_/])(embed|embedding|aqa|imagen|veo|lyria|tts|audio|native-audio|live|computer-use|robotics|antigravity-preview|deep-research|research|bison|gecko)(?:$|[-_/0-9.])/.test(idLower)) {
+  if (/(?:^|[-_/])(embed|embedding|aqa|imagen|veo|lyria|tts|audio|native-audio|live|computer-use|robotics|antigravity-preview|deep-research|research|bison|gecko|image|nano-banana|customtools|pro|ultra)(?:$|[-_/0-9.])/.test(idLower)) {
+    return true;
+  }
+  if (/^gemini-4-/.test(idLower)) {
     return true;
   }
   return /(?:computer use|text-to-speech|image generation|video generation|audio generation)/.test(descLower);
@@ -284,7 +321,7 @@ function isExcludedCloudflareModel(
   if (taskName && !taskName.includes("text generation")) return true;
   const idLower = modelId.toLowerCase();
   const descLower = description.toLowerCase();
-  if (/(?:^|[-_/])(clairic|clef|guard|shield|sql|classifier|translation|summarization|whisper|tts|embed|rerank)(?:$|[-_/0-9.])/.test(idLower)) {
+  if (/(?:^|[-_/])(clairic|clef|guard|shield|sql|classifier|translation|summarization|whisper|tts|embed|rerank|phonellm|alpha)(?:$|[-_/0-9.])/.test(idLower)) {
     return true;
   }
   if (/(?:text classification|speech recognition|image classification|embedding|moderation|guardrail)/.test(descLower)) {
@@ -305,8 +342,75 @@ function isExcludedCloudflareModel(
   return false;
 }
 
+function isExcludedOpenAiCompatibleModel(modelId: string): boolean {
+  const idLower = modelId.toLowerCase();
+  return /(?:^|[-_/])(guard|nemoguard|safety-guard|shield|gliner\d*|pii|video-detector|nvclip|clip|riva-translate|translate|decider|calibration|cosmos-reason|phonellm|retriever|reward|ocr|caption)(?:$|[-_/0-9.])/.test(idLower);
+}
+
+function shortlistCatalogResult(
+  provider: ProviderName,
+  shortlist: string[],
+  configuredKeyCount: number,
+): { models: UnifiedCatalogModel[]; status: ProviderDiscoveryStatus } {
+  const nowIso = new Date().toISOString();
+  const models: UnifiedCatalogModel[] = [];
+  let excludedPaidCount = 0;
+  for (const modelId of shortlist) {
+    if (isModelMarkedNonFree(provider, modelId)) {
+      excludedPaidCount += 1;
+      continue;
+    }
+    const caps = classifyByName(modelId);
+    const effectiveCaps = caps.length ? caps : (["chat", "coding"] as ModelCapability[]);
+    models.push({
+      id: `${provider}:${modelId}`,
+      modelId,
+      routeId: `${discoveredModelAccountPrefix}${provider}:${modelId}`,
+      name: modelId,
+      description: `${provider} verified manual shortlist model`,
+      provider,
+      vendor: provider === "gemini" ? "google" : provider,
+      capabilities: effectiveCaps,
+      contextLength: 0,
+      inputModalities: effectiveCaps.includes("vision") ? ["text", "image"] : ["text"],
+      outputModalities: ["text"],
+      supportedParameters: provider === "gemini" ? ["generateContent"] : [],
+      pricingLabel: provider === "cloudflare" ? "Free tier (10,000 neurons/day cap)" : defaultPricingLabel(provider),
+      free: true,
+      freeStatus: "free_tier",
+      local: false,
+      available: !isModelMarkedUnavailable(provider, modelId),
+      configuredKeyCount,
+      source: provider === "gemini" ? "gemini" : "openai-compatible",
+    });
+  }
+  const overlaid = applyUnavailableOverlay(models);
+  return {
+    models: overlaid,
+    status: {
+      provider,
+      status: "online" as const,
+      modelCount: overlaid.length,
+      excludedPaidCount,
+      freeStatus: "free_tier" as const,
+      message: provider === "cloudflare"
+        ? `Manual shortlist locked (${shortlist.length}) · Free tier: 10,000 neurons/day cap`
+        : `Manual shortlist locked (${shortlist.length})`,
+      fetchedAt: nowIso,
+      lastRefreshedAt: nowIso,
+      stale: false,
+      source: "live" as const,
+    },
+  };
+}
+
 async function discoverGeminiModels(accounts: ProviderAccount[], forceRefresh: boolean, signal?: AbortSignal) {
   const geminiAccounts = accounts.filter((account) => account.provider === "gemini");
+  const keyCount = uniqueKeyCount(accounts, "gemini");
+  const shortlist = providerModelShortlist("gemini");
+  if (shortlist) {
+    return shortlistCatalogResult("gemini", shortlist, keyCount);
+  }
   const baseUrl = (geminiAccounts[0]?.baseUrl || defaultProviderBaseUrls.gemini!).replace(/\/+$/, "");
   const apiKey = geminiAccounts[0]?.apiKey || "";
   const key = cacheKey("gemini", baseUrl, apiKey);
@@ -314,8 +418,6 @@ async function discoverGeminiModels(accounts: ProviderAccount[], forceRefresh: b
   if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
     return { ...cached.value, models: applyUnavailableOverlay(cached.value.models) };
   }
-
-  const keyCount = uniqueKeyCount(accounts, "gemini");
   try {
     const payload = await fetchJsonWithTimeout(
       `${baseUrl}/v1beta/models`,
@@ -339,7 +441,7 @@ async function discoverGeminiModels(accounts: ProviderAccount[], forceRefresh: b
       const descriptionText = typeof item.description === "string" ? item.description.slice(0, 500) : "";
       if (isExcludedGeminiModel(modelId, descriptionText)) continue;
       const caps = classifyByName(modelId);
-      if (!caps.includes("chat")) continue;
+      if (!caps.includes("chat") || isExcludedOpenAiCompatibleModel(modelId)) continue;
 
       const billing = inspectModelBillingMetadata(item as Record<string, unknown>, descriptionText);
       if (billing.explicitPaid || isModelMarkedNonFree("gemini", modelId)) {
@@ -402,6 +504,11 @@ async function discoverOpenAiCompatibleModels(
   signal?: AbortSignal,
 ) {
   const providerAccounts = accounts.filter((account) => account.provider === provider);
+  const keyCount = uniqueKeyCount(accounts, provider);
+  const shortlist = providerModelShortlist(provider);
+  if (shortlist) {
+    return shortlistCatalogResult(provider, shortlist, keyCount);
+  }
   const baseUrl = (providerAccounts[0]?.baseUrl || defaultProviderBaseUrls[provider] || "").replace(/\/+$/, "");
   const apiKey = providerAccounts[0]?.apiKey || "";
   if (!baseUrl) {
@@ -413,8 +520,6 @@ async function discoverOpenAiCompatibleModels(
   if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
     return { ...cached.value, models: applyUnavailableOverlay(cached.value.models) };
   }
-
-  const keyCount = uniqueKeyCount(accounts, provider);
   try {
     const payload = await fetchJsonWithTimeout(
       openAiModelsUrl(baseUrl),
@@ -438,7 +543,7 @@ async function discoverOpenAiCompatibleModels(
       if (/(?:embed|audio|speech|whisper|tts|image|rerank|moderation)/.test(`${metaType} ${metaModality}`)) continue;
 
       const caps = classifyByName(modelId);
-      if (!caps.includes("chat")) continue;
+      if (!caps.includes("chat") || isExcludedOpenAiCompatibleModel(modelId)) continue;
 
       const billing = inspectModelBillingMetadata(item as Record<string, unknown>);
       const verifiedFree = billing.explicitFree && !billing.explicitPaid;
@@ -510,6 +615,11 @@ async function discoverOpenAiCompatibleModels(
 
 async function discoverCloudflareModels(accounts: ProviderAccount[], forceRefresh: boolean, signal?: AbortSignal) {
   const cfAccounts = accounts.filter((account) => account.provider === "cloudflare");
+  const keyCount = uniqueKeyCount(accounts, "cloudflare");
+  const shortlist = providerModelShortlist("cloudflare");
+  if (shortlist) {
+    return shortlistCatalogResult("cloudflare", shortlist, keyCount);
+  }
   const baseUrl = (cfAccounts[0]?.baseUrl || "").replace(/\/+$/, "");
   const apiKey = cfAccounts[0]?.apiKey || "";
   if (!baseUrl) {
@@ -521,8 +631,6 @@ async function discoverCloudflareModels(accounts: ProviderAccount[], forceRefres
   if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
     return { ...cached.value, models: applyUnavailableOverlay(cached.value.models) };
   }
-
-  const keyCount = uniqueKeyCount(accounts, "cloudflare");
   try {
     const payload = await fetchJsonWithTimeout(
       `${baseUrl}/models/search?per_page=100`,
@@ -545,7 +653,7 @@ async function discoverCloudflareModels(accounts: ProviderAccount[], forceRefres
       const descriptionText = typeof item.description === "string" ? item.description.slice(0, 500) : "Cloudflare Workers AI model";
       if (!taskName || isExcludedCloudflareModel(modelId, descriptionText, taskName, item?.properties)) continue;
       const caps = classifyByName(modelId);
-      if (!caps.includes("chat")) continue;
+      if (!caps.includes("chat") || isExcludedOpenAiCompatibleModel(modelId)) continue;
 
       const billing = inspectModelBillingMetadata(item as Record<string, unknown>, descriptionText);
       if (billing.explicitPaid || isModelMarkedNonFree("cloudflare", modelId)) {
@@ -629,7 +737,7 @@ async function discoverAnthropicModels(accounts: ProviderAccount[], forceRefresh
       const modelId = item.id.trim();
       if (!modelId || !DISCOVER_MODEL_ID_PATTERN.test(modelId)) continue;
       const caps = classifyByName(modelId);
-      if (!caps.includes("chat")) continue;
+      if (!caps.includes("chat") || isExcludedOpenAiCompatibleModel(modelId)) continue;
       const billing = inspectModelBillingMetadata(item as Record<string, unknown>);
       if (!(billing.explicitFree && !billing.explicitPaid) || isModelMarkedNonFree("anthropic", modelId)) {
         excludedPaidCount += 1;
@@ -799,7 +907,7 @@ export async function discoverOllamaStatus(baseUrlOverride?: string, signal?: Ab
 
 export async function getUnifiedModelCatalog(
   accounts: ProviderAccount[],
-  options: { forceRefresh?: boolean; signal?: AbortSignal; probeOllama?: boolean } = {},
+  options: { forceRefresh?: boolean; signal?: AbortSignal; probeOllama?: boolean; includeGemini?: boolean } = {},
 ): Promise<UnifiedModelCatalog> {
   const forceRefresh = Boolean(options.forceRefresh);
   const providersPresent = new Set(accounts.map((account) => account.provider));
@@ -860,7 +968,7 @@ export async function getUnifiedModelCatalog(
     );
   }
 
-  if (providersPresent.has("gemini")) {
+  if (providersPresent.has("gemini") && options.includeGemini !== false) {
     tasks.push(discoverGeminiModels(accounts, forceRefresh, options.signal));
   }
 
@@ -900,12 +1008,27 @@ export async function getUnifiedModelCatalog(
     || Number(right.free) - Number(left.free)
     || left.name.localeCompare(right.name));
 
+  const excludedPaidCount = providerStatuses.reduce((sum, entry) => sum + (entry.excludedPaidCount ?? 0), 0);
+
   return {
     models: allModels,
     providers: providerStatuses,
+    excludedPaidCount,
     fetchedAt: latestFetchedAt,
     stale: openRouterStale || providerStatuses.some((entry) => entry.stale),
   };
+}
+
+export function isModelVerifiedExplicitFree(provider: ProviderName, modelId: string): boolean {
+  if (provider === "openrouter") {
+    return isOpenRouterModelVerifiedFreeInCache(modelId) === true;
+  }
+  for (const [key, entry] of providerCatalogCache.entries()) {
+    if (!key.startsWith(`${provider}:`)) continue;
+    const match = entry.value.models.find((item) => item.modelId === modelId);
+    if (match) return Boolean(match.free && match.freeStatus === "free" && match.available);
+  }
+  return false;
 }
 
 export async function refreshProviderCatalog(provider: ProviderName, accounts: ProviderAccount[], signal?: AbortSignal): Promise<void> {
@@ -945,8 +1068,28 @@ export function triggerThrottledProviderRefresh(provider: ProviderName, accounts
   return true;
 }
 
-export function evictUnavailableModel(provider: ProviderName, modelId: string, accounts: ProviderAccount[]): { evicted: boolean; refreshTriggered: boolean } {
-  unavailableModels.set(unavailableKey(provider, modelId), Date.now() + unavailableTtlMs());
+export function evictUnavailableModel(
+  provider: ProviderName,
+  modelId: string,
+  accounts: ProviderAccount[],
+  details?: { reason?: string; statusCode?: number; keyId?: string | null; ttlMs?: number; store?: SecurityStore | null },
+): { evicted: boolean; refreshTriggered: boolean } {
+  const ttlMs = details?.ttlMs ?? unavailableTtlMs();
+  const now = new Date();
+  unavailableModels.set(unavailableKey(provider, modelId), now.getTime() + ttlMs);
+  const store = details?.store !== undefined ? details.store : blockedModelsStore;
+  try {
+    store?.recordBlockedPaidModel({
+      provider,
+      keyId: details?.keyId ?? null,
+      modelId,
+      blockType: "unavailable",
+      reason: details?.reason || "Provider reported model unavailable (404/deprecated)",
+      statusCode: details?.statusCode ?? 404,
+      ttlMs,
+      now,
+    });
+  } catch { /* Ignore mocked/closed DB errors */ }
   if (provider === "openrouter") {
     markOpenRouterModelUnavailable(modelId);
   } else {
@@ -976,13 +1119,24 @@ export function markModelNonFree(
   accounts: ProviderAccount[],
   keyId?: string,
   globalForProvider = false,
+  details?: { reason?: string; statusCode?: number; ttlMs?: number; store?: SecurityStore | null },
 ): { marked: boolean } {
-  const expiresAt = Date.now() + MODEL_NON_FREE_TTL_MS;
+  const ttlMs = details?.ttlMs ?? MODEL_NON_FREE_TTL_MS;
+  const now = new Date();
+  const expiresAt = now.getTime() + ttlMs;
+  const store = details?.store !== undefined ? details.store : blockedModelsStore;
+  const reasonText = details?.reason || "Blocked non-free or billing-gated model";
   if (keyId) {
     nonFreeModels.set(`${provider}:${keyId}:${modelId}`, expiresAt);
+    try {
+      store?.recordBlockedPaidModel({ provider, keyId, modelId, reason: reasonText, statusCode: details?.statusCode ?? null, ttlMs, now });
+    } catch { /* Ignore mocked/closed DB errors */ }
   }
   if (!keyId || globalForProvider || provider === "openrouter") {
     nonFreeModels.set(`${provider}:*:${modelId}`, expiresAt);
+    try {
+      store?.recordBlockedPaidModel({ provider, keyId: null, modelId, reason: reasonText, statusCode: details?.statusCode ?? null, ttlMs, now });
+    } catch { /* Ignore mocked/closed DB errors */ }
   }
   if (provider === "openrouter") {
     markOpenRouterModelNonFree(modelId);
@@ -1056,4 +1210,5 @@ export function resetUnifiedModelCatalogCacheForTests() {
   unavailableModels.clear();
   nonFreeModels.clear();
   lastThrottledRefreshAt.clear();
+  blockedModelsStore = null;
 }

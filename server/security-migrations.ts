@@ -129,6 +129,28 @@ export const securityMigrations:Migration[]=[
       CREATE INDEX IF NOT EXISTS provider_key_buckets_lookup_idx ON provider_key_usage_buckets(workspace_id,bucket_type,bucket_key);
     `);
   }},
+  {version:7,up(database){
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS blocked_paid_models(
+        block_key TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        key_id TEXT,
+        model_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        status_code INTEGER,
+        blocked_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS blocked_paid_models_expires_idx ON blocked_paid_models(expires_at);
+    `);
+  }},
+  {version:8,up(database){
+    const columns=database.prepare("PRAGMA table_info(blocked_paid_models)").all() as Array<{name:string}>;
+    if(!columns.some((col)=>col.name==="block_type")){
+      database.exec("ALTER TABLE blocked_paid_models ADD COLUMN block_type TEXT NOT NULL DEFAULT 'paid'");
+    }
+    database.exec("CREATE INDEX IF NOT EXISTS blocked_paid_models_type_idx ON blocked_paid_models(block_type,expires_at)");
+  }},
 ];
 
 export function applySecurityMigrations(database:DatabaseSync){database.exec("CREATE TABLE IF NOT EXISTS security_schema_migrations(version INTEGER PRIMARY KEY,applied_at TEXT NOT NULL)");const applied=new Set((database.prepare("SELECT version FROM security_schema_migrations").all() as Array<{version:number}>).map((row)=>row.version));for(const migration of securityMigrations){if(applied.has(migration.version))continue;database.exec("BEGIN IMMEDIATE");try{migration.up(database);database.prepare("INSERT INTO security_schema_migrations(version,applied_at) VALUES(?,?)").run(migration.version,new Date().toISOString());database.exec("COMMIT");}catch(error){database.exec("ROLLBACK");throw error;}}return securityMigrations.map((item)=>item.version);}

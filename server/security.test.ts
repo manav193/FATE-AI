@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import type {Server} from "node:http";
 import {createApp} from "./app";
+import {resetUnifiedModelCatalogCacheForTests} from "./model-catalog";
+import {resetOpenRouterModelCacheForTests} from "./openrouter-models";
 import {SecurityStore,validateProviderBaseUrl} from "./security-store";
 import {cookieOptions} from "./security";
 import {SqliteConversationRepository} from "./sqlite-conversations";
@@ -14,7 +16,7 @@ function cookie(response:Response){return response.headers.get("set-cookie")?.sp
 async function register(baseUrl:string,email:string):Promise<Client>{const response=await fetch(baseUrl+"/api/auth/register",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({email,password:"correct horse battery staple",displayName:email.split("@")[0]})});assert.equal(response.status,201);const body=await response.json() as {user:{id:string};workspace:{id:string};csrfToken:string};const value=cookie(response);return{cookie:value,csrf:body.csrfToken,userId:body.user.id,workspaceId:body.workspace.id,request:(route,init={})=>{const headers=new Headers(init.headers);headers.set("cookie",value);if(!["GET","HEAD"].includes((init.method||"GET").toUpperCase()))headers.set("x-csrf-token",body.csrfToken);return fetch(baseUrl+route,{...init,headers});}};}
 async function withApi(run:(baseUrl:string,store:SecurityStore)=>Promise<void>,options:{filename?:string;loginLimit?:string}={}){const previousKey=process.env.FATE_MASTER_ENCRYPTION_KEY,previousLimit=process.env.FATE_LOGIN_RATE_LIMIT;process.env.FATE_MASTER_ENCRYPTION_KEY=Buffer.alloc(32,7).toString("base64");if(options.loginLimit)process.env.FATE_LOGIN_RATE_LIMIT=options.loginLimit;const filename=options.filename??":memory:",store=new SecurityStore(filename),conversations=new SqliteConversationRepository(filename),server=createApp({security:store,conversations,auth:true}).listen(0,"127.0.0.1");await new Promise<void>((resolve)=>server.once("listening",resolve));const address=(server as Server).address();if(!address||typeof address==="string")throw new Error("No test port");try{await run(`http://127.0.0.1:${address.port}`,store);}finally{await new Promise<void>((resolve)=>server.close(()=>resolve()));store.close();conversations.close();previousKey===undefined?delete process.env.FATE_MASTER_ENCRYPTION_KEY:process.env.FATE_MASTER_ENCRYPTION_KEY=previousKey;previousLimit===undefined?delete process.env.FATE_LOGIN_RATE_LIMIT:process.env.FATE_LOGIN_RATE_LIMIT=previousLimit;}}
 
-test("registration normalizes unique email and stores an Argon2id hash",()=>{const store=new SecurityStore(":memory:");try{const user=store.createUser(" Person@Example.COM "," Person ","correct horse battery staple");assert.equal(user.email,"person@example.com");assert.match(store.passwordHashForUser(user.id)||"",/^argon2id\$/);assert.equal(store.passwordHashForUser(user.id)?.includes("correct horse"),false);assert.throws(()=>store.createUser("person@example.com","Other","correct horse battery staple"));assert.deepEqual(store.migrationVersions(),[1,2,3,4,5,6]);}finally{store.close();}});
+test("registration normalizes unique email and stores an Argon2id hash",()=>{const store=new SecurityStore(":memory:");try{const user=store.createUser(" Person@Example.COM "," Person ","correct horse battery staple");assert.equal(user.email,"person@example.com");assert.match(store.passwordHashForUser(user.id)||"",/^argon2id\$/);assert.equal(store.passwordHashForUser(user.id)?.includes("correct horse"),false);assert.throws(()=>store.createUser("person@example.com","Other","correct horse battery staple"));assert.deepEqual(store.migrationVersions(),[1,2,3,4,5,6,7,8]);}finally{store.close();}});
 
 test("secure-cookie override is honored outside production",()=>{const previous=process.env.FATE_COOKIE_SECURE;process.env.FATE_COOKIE_SECURE="true";try{assert.equal(cookieOptions().secure,true);assert.equal(cookieOptions().httpOnly,true);assert.equal(cookieOptions().sameSite,"strict");}finally{previous===undefined?delete process.env.FATE_COOKIE_SECURE:process.env.FATE_COOKIE_SECURE=previous;}});
 
@@ -32,7 +34,7 @@ test("workspace roles allow viewer reads but block credentials, escalation, and 
 
 test("cross-workspace conversation IDs are rejected",async()=>withApi(async(baseUrl)=>{const alice=await register(baseUrl,"isolation-alice@example.com"),bob=await register(baseUrl,"isolation-bob@example.com"),created=await alice.request("/api/workspaces",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({name:"Private project"})}),workspace=(await created.json() as {workspace:{id:string}}).workspace;await alice.request(`/api/workspaces/${workspace.id}/switch`,{method:"POST",headers:{"content-type":"application/json"},body:"{}"});const response=await alice.request("/api/conversations",{method:"POST",headers:{"content-type":"application/json"},body:"{}"}),conversation=(await response.json() as {conversation:{id:string}}).conversation;assert.equal((await bob.request(`/api/conversations/${conversation.id}`)).status,404);}));
 
-test("another authenticated user cannot cancel an active generation",async()=>withApi(async(baseUrl,store)=>{const alice=await register(baseUrl,"generation-alice@example.com"),bob=await register(baseUrl,"generation-bob@example.com");store.createAccount(alice.userId,alice.workspaceId,{provider:"openai",label:"Test stream",apiKey:"sk-test-stream-key",model:"test-model",priority:0,enabled:true});const originalFetch=globalThis.fetch;let providerCancelled=false;globalThis.fetch=async(input,init)=>{const url=typeof input==="string"?input:input instanceof URL?input.href:input.url;if(url.startsWith(baseUrl))return originalFetch(input,init);return new Response(new ReadableStream<Uint8Array>({cancel(){providerCancelled=true;}}),{status:200,headers:{"content-type":"text/event-stream"}});};try{const stream=await alice.request("/api/chat/stream",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({messages:[{role:"user",content:"hold this stream"}]})}),generationId=stream.headers.get("x-generation-id");assert.equal(stream.status,200);assert.ok(generationId);assert.equal((await bob.request(`/api/chat/generations/${generationId}/cancel`,{method:"POST",headers:{"content-type":"application/json"},body:"{}"})).status,404);assert.equal((await alice.request(`/api/chat/generations/${generationId}/cancel`,{method:"POST",headers:{"content-type":"application/json"},body:"{}"})).status,202);await stream.text();assert.equal(providerCancelled,true);}finally{globalThis.fetch=originalFetch;}}));
+test("another authenticated user cannot cancel an active generation",async()=>withApi(async(baseUrl,store)=>{const alice=await register(baseUrl,"generation-alice@example.com"),bob=await register(baseUrl,"generation-bob@example.com");store.createAccount(alice.userId,alice.workspaceId,{provider:"groq",label:"Test stream",apiKey:"gsk-test-stream-key",model:"test-model",priority:0,enabled:true});const originalFetch=globalThis.fetch;let providerCancelled=false;globalThis.fetch=async(input,init)=>{const url=typeof input==="string"?input:input instanceof URL?input.href:input.url;if(url.startsWith(baseUrl))return originalFetch(input,init);return new Response(new ReadableStream<Uint8Array>({cancel(){providerCancelled=true;}}),{status:200,headers:{"content-type":"text/event-stream"}});};try{const stream=await alice.request("/api/chat/stream",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({messages:[{role:"user",content:"hold this stream"}]})}),generationId=stream.headers.get("x-generation-id");assert.equal(stream.status,200);assert.ok(generationId);assert.equal((await bob.request(`/api/chat/generations/${generationId}/cancel`,{method:"POST",headers:{"content-type":"application/json"},body:"{}"})).status,404);assert.equal((await alice.request(`/api/chat/generations/${generationId}/cancel`,{method:"POST",headers:{"content-type":"application/json"},body:"{}"})).status,202);await stream.text();assert.equal(providerCancelled,true);}finally{globalThis.fetch=originalFetch;}}));
 
 test("invitations enforce recipient identity, expiration, and transactional acceptance",()=>{const store=new SecurityStore(":memory:");try{const owner=store.createUser("owner@example.com","Owner","correct horse battery staple"),guest=store.createUser("guest@example.com","Guest","correct horse battery staple"),workspace=store.listWorkspaces(owner.id)[0],created=store.createInvitation(owner.id,workspace.id,"guest@example.com","member",60_000);assert.throws(()=>store.acceptInvitation(owner.id,created.token),/invalid or expired/);store.database.prepare("UPDATE invitations SET expires_at=? WHERE id=?").run(new Date(Date.now()-1000).toISOString(),created.invitation.id);assert.throws(()=>store.acceptInvitation(guest.id,created.token),/invalid or expired/);assert.equal(store.listWorkspaces(guest.id).some((item)=>item.id===workspace.id),false);}finally{store.close();}});
 
@@ -131,5 +133,478 @@ test("PUT /api/settings accepts valid runtime, discovered, and OpenRouter route 
     });
   } finally {
     prevGroq === undefined ? delete process.env.GROQ_API_KEY : process.env.GROQ_API_KEY = prevGroq;
+  }
+});
+
+test("enforces zero-paid-models policy across discovery endpoints and blocks/skips paid routes on dispatch", async () => {
+  const prevEnv = {
+    OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    GROQ_API_KEY: process.env.GROQ_API_KEY,
+    OLLAMA_ENABLED: process.env.OLLAMA_ENABLED,
+  };
+  const originalFetch = globalThis.fetch;
+  const upstreamCalls: string[] = [];
+  process.env.OPENROUTER_API_KEY = "sk-or-test-key";
+  process.env.OPENAI_API_KEY = "sk-openai-test-key";
+  process.env.ANTHROPIC_API_KEY = "sk-ant-test-key";
+  delete process.env.GROQ_API_KEY;
+  process.env.OLLAMA_ENABLED = "false";
+  resetOpenRouterModelCacheForTests();
+  resetUnifiedModelCatalogCacheForTests();
+
+  try {
+    await withApi(async (baseUrl) => {
+      const client = await register(baseUrl, "zero-paid@example.com");
+      globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith(baseUrl)) return originalFetch(input, init);
+        upstreamCalls.push(url);
+        if (url.startsWith("https://openrouter.ai/api/v1/models")) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                { id: "vendor/paid-chat", name: "Paid Chat", context_length: 32000, pricing: { prompt: "0.0005", completion: "0.0015" } },
+                { id: "vendor/unknown-price", name: "Unknown Price", context_length: 16000, pricing: {} },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "https://openrouter.ai/api/v1/key") {
+          return new Response(JSON.stringify({ data: { is_free_tier: true } }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (url === "https://api.openai.com/v1/models") {
+          return new Response(JSON.stringify({ data: [{ id: "gpt-4.1" }] }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (url === "https://api.groq.com/openai/v1/models") {
+          return new Response(
+            JSON.stringify({
+              data: [
+                { id: "groq-paid-pro", object: "model", billing_required: true },
+                { id: "llama-3.1-8b-instant", object: "model", context_window: 131072 },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "https://api.groq.com/openai/v1/chat/completions") {
+          return new Response(
+            JSON.stringify({
+              model: "llama-3.1-8b-instant",
+              choices: [{ message: { content: "Free Groq reply" } }],
+              usage: { prompt_tokens: 5, completion_tokens: 3 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ error: { message: `Unexpected upstream URL: ${url}` } }), { status: 500 });
+      }) as typeof fetch;
+
+      const modelsRes = await client.request("/api/models?refresh=true");
+      assert.equal(modelsRes.status, 200);
+      const modelsBody = await modelsRes.json() as {
+        models: Array<{ provider: string; model: string }>;
+        excludedPaidCount: number;
+      };
+      assert.equal(modelsBody.models.length, 0);
+      assert.ok(modelsBody.excludedPaidCount >= 2);
+
+      const orRes = await client.request("/api/openrouter/models?refresh=true");
+      assert.equal(orRes.status, 200);
+      const orBody = await orRes.json() as { models: Array<{ id: string }>; excludedPaidCount: number };
+      assert.equal(orBody.models.length, 0);
+      assert.equal(orBody.excludedPaidCount, 2);
+
+      const providersRes = await client.request("/api/providers");
+      assert.equal(providersRes.status, 200);
+      const providersBody = await providersRes.json() as { providers: Array<{ provider: string; model: string }> };
+      assert.equal(providersBody.providers.length, 0);
+
+      const codingProvidersRes = await client.request("/api/providers?capability=coding");
+      assert.equal(codingProvidersRes.status, 200);
+      const codingProvidersBody = await codingProvidersRes.json() as { providers: Array<{ provider: string; model: string }> };
+      assert.equal(codingProvidersBody.providers.length, 0);
+
+      const paidVaultProvider = await client.request("/api/vault/accounts", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provider: "openai", label: "Paid OpenAI", model: "gpt-4.1", apiKey: "sk-test-openai" }),
+      });
+      assert.equal(paidVaultProvider.status, 400);
+
+      const paidOpenRouterVault = await client.request("/api/vault/accounts", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provider: "openrouter", label: "Paid OR", model: "vendor/paid-chat", apiKey: "sk-or-test" }),
+      });
+      assert.equal(paidOpenRouterVault.status, 400);
+
+      upstreamCalls.length = 0;
+      const blockedChat = await client.request("/api/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          task: "chat",
+          preferredAccountId: "openrouter-model:vendor/paid-chat",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      assert.equal(blockedChat.status, 503);
+
+      const blockedStream = await client.request("/api/chat/stream", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          task: "chat",
+          preferredAccountId: "discover:openai:gpt-4.1",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      assert.equal(blockedStream.status, 503);
+
+      const blockedCompare = await client.request("/api/compare", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          accountIds: ["openrouter-model:vendor/paid-chat", "discover:openai:gpt-4.1"],
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      assert.equal(blockedCompare.status, 503);
+
+      const blockedAgent = await client.request("/api/agent/run", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          task: "list files",
+          preferredAccountId: "openrouter-model:vendor/paid-chat",
+        }),
+      });
+      assert.equal(blockedAgent.status, 503);
+      assert.equal(
+        upstreamCalls.some((url) => url.includes("/chat/completions") || url.includes("/messages")),
+        false,
+      );
+
+      // Now configure a free-tier Groq key alongside paid routes and ensure forced paid selection falls back to free Groq
+      process.env.GROQ_API_KEY = "gsk_free_test_key";
+      resetUnifiedModelCatalogCacheForTests();
+      const mixedModels = await (await client.request("/api/models?refresh=true")).json() as {
+        models: Array<{ provider: string; modelId: string }>;
+      };
+      assert.deepEqual(mixedModels.models.map((item) => `${item.provider}:${item.modelId}`), ["groq:llama-3.1-8b-instant"]);
+      const mixedProviders = await (await client.request("/api/providers")).json() as { providers: Array<{ provider: string; model: string; free: boolean }> };
+      assert.equal(mixedProviders.providers.length, 1);
+      assert.equal(mixedProviders.providers.every((item) => item.free === true), true);
+
+      upstreamCalls.length = 0;
+      const fallbackChat = await client.request("/api/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          task: "chat",
+          preferredAccountId: "openrouter-model:vendor/paid-chat",
+          messages: [{ role: "user", content: "hello" }],
+        }),
+      });
+      assert.equal(fallbackChat.status, 200);
+      const chatBody = await fallbackChat.json() as { message: string; route: { provider: string; model: string } };
+      assert.equal(chatBody.route.provider, "groq");
+      assert.equal(chatBody.route.model, "llama-3.1-8b-instant");
+      assert.equal(chatBody.message, "Free Groq reply");
+      assert.equal(upstreamCalls.some((url) => url.includes("openrouter.ai/api/v1/chat/completions")), false);
+      assert.equal(upstreamCalls.some((url) => url.includes("api.openai.com/v1/chat/completions")), false);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [key, value] of Object.entries(prevEnv)) {
+      value === undefined ? delete process.env[key] : (process.env[key] = value);
+    }
+    resetOpenRouterModelCacheForTests();
+    resetUnifiedModelCatalogCacheForTests();
+  }
+});
+
+test("persists runtime 402/billing blocks in SQLite across store and cache resets", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "fate-paid-persist-"));
+  const dbPath = path.join(dir, "fate.sqlite");
+  const prevGroq = process.env.GROQ_API_KEY;
+  const prevOllama = process.env.OLLAMA_ENABLED;
+  const originalFetch = globalThis.fetch;
+  process.env.GROQ_API_KEY = "gsk_persist_test";
+  process.env.OLLAMA_ENABLED = "false";
+  resetOpenRouterModelCacheForTests();
+  resetUnifiedModelCatalogCacheForTests();
+
+  const chatDispatchedModels: string[] = [];
+  let localBaseUrl = "";
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (localBaseUrl && url.startsWith(localBaseUrl)) return originalFetch(input, init);
+    if (url === "https://api.groq.com/openai/v1/models") {
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: "groq-paid-gate", object: "model", context_window: 131072 },
+            { id: "groq-free-ok", object: "model", context_window: 131072 },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url === "https://api.groq.com/openai/v1/chat/completions") {
+      const payload = JSON.parse(String(init?.body || "{}")) as { model?: string };
+      chatDispatchedModels.push(payload.model || "");
+      if (payload.model === "groq-paid-gate") {
+        return new Response(
+          JSON.stringify({ error: { message: "Payment required: billing credits needed" } }),
+          { status: 402, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          model: payload.model || "groq-free-ok",
+          choices: [{ message: { content: "Recovered free model reply" } }],
+          usage: { prompt_tokens: 4, completion_tokens: 3 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("Not Found", { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    await withApi(async (baseUrl, store) => {
+      localBaseUrl = baseUrl;
+      const client = await register(baseUrl, "persist@example.com");
+      const firstChat = await client.request("/api/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          task: "chat",
+          preferredAccountId: "discover:groq:groq-paid-gate",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      assert.equal(firstChat.status, 200);
+      const firstBody = await firstChat.json() as { route: { model: string } };
+      assert.equal(firstBody.route.model, "groq-free-ok");
+      assert.deepEqual(chatDispatchedModels, ["groq-paid-gate", "groq-free-ok"]);
+      assert.ok(store.listBlockedPaidModels().length >= 1);
+    }, { filename: dbPath });
+
+    // Simulate server restart: clear all in-memory catalog caches and reopen same SQLite file
+    resetOpenRouterModelCacheForTests();
+    resetUnifiedModelCatalogCacheForTests();
+    chatDispatchedModels.length = 0;
+
+    await withApi(async (baseUrl) => {
+      localBaseUrl = baseUrl;
+      const loginRes = await fetch(baseUrl + "/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: "persist@example.com", password: "correct horse battery staple" }),
+      });
+      assert.equal(loginRes.status, 200);
+      const loginBody = await loginRes.json() as { csrfToken: string };
+      const authCookie = cookie(loginRes);
+      const authedFetch = (route: string, init: RequestInit = {}) => {
+        const headers = new Headers(init.headers);
+        headers.set("cookie", authCookie);
+        if (!["GET", "HEAD"].includes((init.method || "GET").toUpperCase())) {
+          headers.set("x-csrf-token", loginBody.csrfToken);
+        }
+        return fetch(baseUrl + route, { ...init, headers });
+      };
+
+      const modelsAfterRestart = await (await authedFetch("/api/models?refresh=true")).json() as {
+        models: Array<{ provider: string; modelId: string }>;
+        excludedPaidCount: number;
+      };
+      assert.deepEqual(modelsAfterRestart.models.map((item) => item.modelId), ["groq-free-ok"]);
+      assert.ok(modelsAfterRestart.excludedPaidCount >= 1);
+
+      const secondChat = await authedFetch("/api/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          task: "chat",
+          preferredAccountId: "discover:groq:groq-paid-gate",
+          messages: [{ role: "user", content: "second turn" }],
+        }),
+      });
+      assert.equal(secondChat.status, 200);
+      const secondBody = await secondChat.json() as { route: { model: string } };
+      assert.equal(secondBody.route.model, "groq-free-ok");
+      // Never dispatches to groq-paid-gate after restart!
+      assert.deepEqual(chatDispatchedModels, ["groq-free-ok"]);
+    }, { filename: dbPath });
+  } finally {
+    globalThis.fetch = originalFetch;
+    prevGroq === undefined ? delete process.env.GROQ_API_KEY : (process.env.GROQ_API_KEY = prevGroq);
+    prevOllama === undefined ? delete process.env.OLLAMA_ENABLED : (process.env.OLLAMA_ENABLED = prevOllama);
+    resetOpenRouterModelCacheForTests();
+    resetUnifiedModelCatalogCacheForTests();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("hides Gemini from /api/providers and /api/models by default unless escalateToGemini=true", async () => {
+  const prevGemini = process.env.GEMINI_API_KEY;
+  const prevGroq = process.env.GROQ_API_KEY;
+  const prevOllama = process.env.OLLAMA_ENABLED;
+  const originalFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = "AIza-hide-default-test";
+  process.env.GROQ_API_KEY = "gsk_hide_default_test";
+  process.env.OLLAMA_ENABLED = "false";
+  resetUnifiedModelCatalogCacheForTests();
+
+  try {
+    await withApi(async (baseUrl) => {
+      const client = await register(baseUrl, "gemini-hide@example.com");
+      globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith(baseUrl)) return originalFetch(input, init);
+        if (url.includes("generativelanguage.googleapis.com/v1beta/models")) {
+          return new Response(
+            JSON.stringify({
+              models: [
+                { name: "models/gemini-3.7-flash", supportedGenerationMethods: ["generateContent"] },
+                { name: "models/gemini-3.1-pro-preview", supportedGenerationMethods: ["generateContent"] },
+                { name: "models/gemini-3.1-flash-image", supportedGenerationMethods: ["generateContent"] },
+                { name: "models/gemini-4-argon", supportedGenerationMethods: ["generateContent"] },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url === "https://api.groq.com/openai/v1/models") {
+          return new Response(JSON.stringify({ data: [{ id: "allam-2-7b" }] }), { status: 200 });
+        }
+        return new Response("Not found", { status: 404 });
+      }) as typeof fetch;
+
+      const defaultProviders = await (await client.request("/api/providers")).json() as {
+        providers: Array<{ provider: string; model: string }>;
+      };
+      assert.equal(defaultProviders.providers.some((item) => item.provider === "gemini"), false);
+      assert.deepEqual(defaultProviders.providers.map((item) => `${item.provider}:${item.model}`), ["groq:allam-2-7b"]);
+
+      const defaultModels = await (await client.request("/api/models")).json() as {
+        models: Array<{ provider: string; modelId: string }>;
+      };
+      assert.equal(defaultModels.models.some((item) => item.provider === "gemini"), false);
+
+      const escalatedProviders = await (await client.request("/api/providers?escalateToGemini=true")).json() as {
+        providers: Array<{ provider: string; model: string }>;
+      };
+      const geminiModels = escalatedProviders.providers.filter((item) => item.provider === "gemini").map((item) => item.model);
+      assert.deepEqual(geminiModels, ["gemini-3.7-flash"]);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    prevGemini === undefined ? delete process.env.GEMINI_API_KEY : (process.env.GEMINI_API_KEY = prevGemini);
+    prevGroq === undefined ? delete process.env.GROQ_API_KEY : (process.env.GROQ_API_KEY = prevGroq);
+    prevOllama === undefined ? delete process.env.OLLAMA_ENABLED : (process.env.OLLAMA_ENABLED = prevOllama);
+    resetUnifiedModelCatalogCacheForTests();
+  }
+});
+
+test("persists runtime 404/model_unavailable evictions in SQLite across store and cache resets", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "fate-404-persist-"));
+  const dbPath = path.join(dir, "fate.sqlite");
+  const prevGroq = process.env.GROQ_API_KEY;
+  const prevGroqModel = process.env.GROQ_MODEL;
+  const prevNvidia = process.env.NVIDIA_API_KEY;
+  const prevNvidiaModel = process.env.NVIDIA_MODEL;
+  const prevOllama = process.env.OLLAMA_ENABLED;
+  const originalFetch = globalThis.fetch;
+
+  process.env.GROQ_API_KEY = "gsk_404_persist";
+  process.env.GROQ_MODEL = "llama-3.1-8b-instant";
+  process.env.NVIDIA_API_KEY = "nvapi_404_persist";
+  process.env.NVIDIA_MODEL = "z-ai/glm-5.3-flash";
+  process.env.OLLAMA_ENABLED = "false";
+  resetUnifiedModelCatalogCacheForTests();
+
+  const dispatched: string[] = [];
+  let localBaseUrl = "";
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (localBaseUrl && url.startsWith(localBaseUrl)) return originalFetch(input, init);
+    const payload = init?.body ? (JSON.parse(String(init.body)) as { model?: string }) : {};
+    if (url.includes("/chat/completions")) {
+      dispatched.push(payload.model || url);
+    }
+    if (url.includes("api.groq.com")) {
+      return new Response(JSON.stringify({ error: { message: "Model llama-3.1-8b-instant does not exist" } }), { status: 404 });
+    }
+    if (url.includes("integrate.api.nvidia.com")) {
+      return new Response(JSON.stringify({ choices: [{ message: { content: "NVIDIA reply" } }] }), { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    await withApi(async (baseUrl, store) => {
+      localBaseUrl = baseUrl;
+      const client = await register(baseUrl, "persist404@example.com");
+      const firstChat = await client.request("/api/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ messages: [{ role: "user", content: "hi" }] }),
+      });
+      assert.equal(firstChat.status, 200);
+      assert.deepEqual(dispatched, ["llama-3.1-8b-instant", "z-ai/glm-5.3-flash"]);
+      const unavail = store.listBlockedPaidModels(new Date(), "unavailable");
+      assert.equal(unavail.some((entry) => entry.provider === "groq" && entry.modelId === "llama-3.1-8b-instant"), true);
+    }, { filename: dbPath });
+
+    // Simulate restart
+    resetUnifiedModelCatalogCacheForTests();
+    dispatched.length = 0;
+
+    await withApi(async (baseUrl) => {
+      localBaseUrl = baseUrl;
+      const loginRes = await fetch(baseUrl + "/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: "persist404@example.com", password: "correct horse battery staple" }),
+      });
+      const loginBody = await loginRes.json() as { csrfToken: string };
+      const authCookie = cookie(loginRes);
+      const authedFetch = (route: string, init: RequestInit = {}) => {
+        const headers = new Headers(init.headers);
+        headers.set("cookie", authCookie);
+        if (!["GET", "HEAD"].includes((init.method || "GET").toUpperCase())) {
+          headers.set("x-csrf-token", loginBody.csrfToken);
+        }
+        return fetch(baseUrl + route, { ...init, headers });
+      };
+
+      const providersAfterRestart = await (await authedFetch("/api/providers")).json() as {
+        providers: Array<{ provider: string; model: string }>;
+      };
+      assert.equal(providersAfterRestart.providers.some((p) => p.model === "llama-3.1-8b-instant"), false);
+
+      const secondChat = await authedFetch("/api/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ messages: [{ role: "user", content: "hi again" }] }),
+      });
+      assert.equal(secondChat.status, 200);
+      assert.deepEqual(dispatched, ["z-ai/glm-5.3-flash"]);
+    }, { filename: dbPath });
+  } finally {
+    globalThis.fetch = originalFetch;
+    prevGroq === undefined ? delete process.env.GROQ_API_KEY : (process.env.GROQ_API_KEY = prevGroq);
+    prevGroqModel === undefined ? delete process.env.GROQ_MODEL : (process.env.GROQ_MODEL = prevGroqModel);
+    prevNvidia === undefined ? delete process.env.NVIDIA_API_KEY : (process.env.NVIDIA_API_KEY = prevNvidia);
+    prevNvidiaModel === undefined ? delete process.env.NVIDIA_MODEL : (process.env.NVIDIA_MODEL = prevNvidiaModel);
+    prevOllama === undefined ? delete process.env.OLLAMA_ENABLED : (process.env.OLLAMA_ENABLED = prevOllama);
+    resetUnifiedModelCatalogCacheForTests();
+    await rm(dir, { recursive: true, force: true });
   }
 });

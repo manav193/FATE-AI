@@ -149,6 +149,36 @@ function mergeNamedKeys(...lists: NamedEnvKey[][]): NamedEnvKey[] {
   return merged;
 }
 
+function parseModelShortlist(listValue?: string, singleValue?: string): string[] {
+  const fromList = listValue
+    ?.split(",")
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .slice(0, 25) ?? [];
+  if (fromList.length) return [...new Set(fromList)];
+  const single = singleValue?.trim();
+  return single ? [single] : [];
+}
+
+const SHORTLIST_ENV_MAP: Partial<Record<ProviderName, string>> = {
+  groq: "GROQ_MODELS",
+  cloudflare: "CLOUDFLARE_MODELS",
+  nvidia: "NVIDIA_MODELS",
+  sambanova: "SAMBANOVA_MODELS",
+  gemini: "GEMINI_MODELS",
+  cerebras: "CEREBRAS_MODELS",
+  mistral: "MISTRAL_MODELS",
+};
+
+export function providerModelShortlist(provider: ProviderName): string[] | null {
+  const envName = SHORTLIST_ENV_MAP[provider];
+  if (!envName) return null;
+  const raw = process.env[envName];
+  if (!raw?.trim()) return null;
+  const list = parseModelShortlist(raw);
+  return list.length ? list : null;
+}
+
 function positiveInt(value: unknown): number | undefined {
   const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : Number.NaN;
   return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
@@ -217,18 +247,22 @@ function fromEnvironment(): ProviderAccount[] {
   const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
   const cfToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
   if (cfAccountId && cfToken) {
-    accounts.push({
-      id: "cloudflare-default",
-      keyId: "env:cloudflare:default",
-      label: "Cloudflare Workers AI",
-      source: "env",
-      provider: "cloudflare",
-      apiKey: cfToken,
-      model: process.env.CLOUDFLARE_MODEL?.trim() || "",
-      priority: 30,
-      enabled: true,
-      baseUrl: `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/ai`,
-    });
+    const cfModels = parseModelShortlist(process.env.CLOUDFLARE_MODELS, process.env.CLOUDFLARE_MODEL);
+    const effectiveCfModels = cfModels.length ? cfModels : [""];
+    for (const [modelIndex, model] of effectiveCfModels.entries()) {
+      accounts.push({
+        id: modelIndex === 0 ? "cloudflare-default" : `cloudflare-default:${modelIndex + 1}`,
+        keyId: "env:cloudflare:default",
+        label: "Cloudflare Workers AI",
+        source: "env",
+        provider: "cloudflare",
+        apiKey: cfToken,
+        model,
+        priority: 30 + modelIndex * 0.1,
+        enabled: true,
+        baseUrl: `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/ai`,
+      });
+    }
   }
 
   const standardProviders: Array<{
@@ -237,37 +271,43 @@ function fromEnvironment(): ProviderAccount[] {
     single?: string;
     multi?: string;
     model?: string;
+    models?: string;
     rpmLimit?: number;
     rpdLimit?: number;
   }> = [
-    { provider: "groq", basePriority: 10, single: process.env.GROQ_API_KEY, multi: process.env.GROQ_API_KEYS, model: process.env.GROQ_MODEL, rpmLimit: positiveInt(process.env.GROQ_RPM_LIMIT), rpdLimit: positiveInt(process.env.GROQ_RPD_LIMIT) },
-    { provider: "nvidia", basePriority: 40, single: process.env.NVIDIA_API_KEY, multi: process.env.NVIDIA_API_KEYS, model: process.env.NVIDIA_MODEL, rpmLimit: positiveInt(process.env.NVIDIA_RPM_LIMIT), rpdLimit: positiveInt(process.env.NVIDIA_RPD_LIMIT) },
-    { provider: "sambanova", basePriority: 50, single: process.env.SAMBANOVA_API_KEY, multi: process.env.SAMBANOVA_API_KEYS, model: process.env.SAMBANOVA_MODEL, rpmLimit: positiveInt(process.env.SAMBANOVA_RPM_LIMIT), rpdLimit: positiveInt(process.env.SAMBANOVA_RPD_LIMIT) },
-    { provider: "cerebras", basePriority: 60, single: process.env.CEREBRAS_API_KEY, multi: process.env.CEREBRAS_API_KEYS, model: process.env.CEREBRAS_MODEL, rpmLimit: positiveInt(process.env.CEREBRAS_RPM_LIMIT), rpdLimit: positiveInt(process.env.CEREBRAS_RPD_LIMIT) },
-    { provider: "mistral", basePriority: 70, single: process.env.MISTRAL_API_KEY, multi: process.env.MISTRAL_API_KEYS, model: process.env.MISTRAL_MODEL, rpmLimit: positiveInt(process.env.MISTRAL_RPM_LIMIT), rpdLimit: positiveInt(process.env.MISTRAL_RPD_LIMIT) },
+    { provider: "groq", basePriority: 10, single: process.env.GROQ_API_KEY, multi: process.env.GROQ_API_KEYS, model: process.env.GROQ_MODEL, models: process.env.GROQ_MODELS, rpmLimit: positiveInt(process.env.GROQ_RPM_LIMIT), rpdLimit: positiveInt(process.env.GROQ_RPD_LIMIT) },
+    { provider: "nvidia", basePriority: 40, single: process.env.NVIDIA_API_KEY, multi: process.env.NVIDIA_API_KEYS, model: process.env.NVIDIA_MODEL, models: process.env.NVIDIA_MODELS, rpmLimit: positiveInt(process.env.NVIDIA_RPM_LIMIT), rpdLimit: positiveInt(process.env.NVIDIA_RPD_LIMIT) },
+    { provider: "sambanova", basePriority: 50, single: process.env.SAMBANOVA_API_KEY, multi: process.env.SAMBANOVA_API_KEYS, model: process.env.SAMBANOVA_MODEL, models: process.env.SAMBANOVA_MODELS, rpmLimit: positiveInt(process.env.SAMBANOVA_RPM_LIMIT), rpdLimit: positiveInt(process.env.SAMBANOVA_RPD_LIMIT) },
+    { provider: "cerebras", basePriority: 60, single: process.env.CEREBRAS_API_KEY, multi: process.env.CEREBRAS_API_KEYS, model: process.env.CEREBRAS_MODEL, models: process.env.CEREBRAS_MODELS, rpmLimit: positiveInt(process.env.CEREBRAS_RPM_LIMIT), rpdLimit: positiveInt(process.env.CEREBRAS_RPD_LIMIT) },
+    { provider: "mistral", basePriority: 70, single: process.env.MISTRAL_API_KEY, multi: process.env.MISTRAL_API_KEYS, model: process.env.MISTRAL_MODEL, models: process.env.MISTRAL_MODELS, rpmLimit: positiveInt(process.env.MISTRAL_RPM_LIMIT), rpdLimit: positiveInt(process.env.MISTRAL_RPD_LIMIT) },
     { provider: "openai", basePriority: 110, single: process.env.OPENAI_API_KEY, multi: process.env.OPENAI_API_KEYS, model: process.env.OPENAI_MODEL, rpmLimit: positiveInt(process.env.OPENAI_RPM_LIMIT), rpdLimit: positiveInt(process.env.OPENAI_RPD_LIMIT) },
     { provider: "anthropic", basePriority: 130, single: process.env.ANTHROPIC_API_KEY, multi: process.env.ANTHROPIC_API_KEYS, model: process.env.ANTHROPIC_MODEL, rpmLimit: positiveInt(process.env.ANTHROPIC_RPM_LIMIT), rpdLimit: positiveInt(process.env.ANTHROPIC_RPD_LIMIT) },
-    { provider: "gemini", basePriority: 200, single: process.env.GEMINI_API_KEY, multi: process.env.GEMINI_API_KEYS, model: process.env.GEMINI_MODEL, rpmLimit: positiveInt(process.env.GEMINI_RPM_LIMIT), rpdLimit: positiveInt(process.env.GEMINI_RPD_LIMIT) },
+    { provider: "gemini", basePriority: 200, single: process.env.GEMINI_API_KEY, multi: process.env.GEMINI_API_KEYS, model: process.env.GEMINI_MODEL, models: process.env.GEMINI_MODELS, rpmLimit: positiveInt(process.env.GEMINI_RPM_LIMIT), rpdLimit: positiveInt(process.env.GEMINI_RPD_LIMIT) },
   ];
 
   for (const entry of standardProviders) {
     const keys = parseNamedKeys(entry.single, entry.multi, entry.provider);
-    for (const [index, keyEntry] of keys.entries()) {
-      const isFirstDefault = index === 0 && keyEntry.label === `${entry.provider}-default`;
-      accounts.push({
-        id: isFirstDefault ? `${entry.provider}-default` : `${entry.provider}-${keyEntry.label}`,
-        keyId: `env:${entry.provider}:${keyEntry.label}`,
-        label: keyEntry.label,
-        source: "env",
-        provider: entry.provider,
-        apiKey: keyEntry.apiKey,
-        model: entry.model?.trim() || "",
-        priority: entry.basePriority + index,
-        enabled: true,
-        baseUrl: defaultProviderBaseUrls[entry.provider],
-        rpmLimit: entry.rpmLimit,
-        rpdLimit: entry.rpdLimit,
-      });
+    const parsedModels = parseModelShortlist(entry.models, entry.model);
+    const effectiveModels = parsedModels.length ? parsedModels : [""];
+    for (const [modelIndex, model] of effectiveModels.entries()) {
+      for (const [index, keyEntry] of keys.entries()) {
+        const isFirstDefault = index === 0 && keyEntry.label === `${entry.provider}-default`;
+        const baseId = isFirstDefault ? `${entry.provider}-default` : `${entry.provider}-${keyEntry.label}`;
+        accounts.push({
+          id: modelIndex === 0 ? baseId : `${baseId}:${modelIndex + 1}`,
+          keyId: `env:${entry.provider}:${keyEntry.label}`,
+          label: keyEntry.label,
+          source: "env",
+          provider: entry.provider,
+          apiKey: keyEntry.apiKey,
+          model,
+          priority: entry.basePriority + modelIndex * 0.1 + index * 0.01,
+          enabled: true,
+          baseUrl: defaultProviderBaseUrls[entry.provider],
+          rpmLimit: entry.rpmLimit,
+          rpdLimit: entry.rpdLimit,
+        });
+      }
     }
   }
 
@@ -340,7 +380,7 @@ export function loadProviderAccounts(): ProviderAccount[] {
 }
 
 export const providerTimeoutMs = Math.max(5_000, Number(process.env.PROVIDER_TIMEOUT_MS) || 45_000);
-export const compareTimeoutMs = Math.min(45_000, Math.max(5_000, Number(process.env.COMPARE_TIMEOUT_MS) || 20_000));
+export const compareTimeoutMs = Math.min(60_000, Math.max(5_000, Number(process.env.COMPARE_TIMEOUT_MS) || 35_000));
 export const ollamaDiscoveryTimeoutMs = Math.min(10_000, Math.max(500, Number(process.env.OLLAMA_TIMEOUT_MS) || 2_000));
 export function modelRefreshMinutes() {
   const parsed = Number(process.env.FATE_MODEL_REFRESH_MINUTES);

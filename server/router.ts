@@ -3,10 +3,33 @@ import { executeProvider, executeProviderStream, classifyProviderError } from ".
 import { chatMaxOutputBytes, compareTimeoutMs, maskApiKey, providerTimeoutMs } from "./config";
 import { keyIdForAccount, LimitsTracker } from "./limits-tracker";
 import { recordProviderAttempt } from "./metrics";
-import { evictUnavailableModel, markModelNonFree } from "./model-catalog";
+import { evictUnavailableModel, isModelMarkedNonFree, isModelMarkedUnavailable, isModelVerifiedExplicitFree, markModelNonFree } from "./model-catalog";
+import { isUltraLargeSlowModel } from "./model-routing";
+import { isOpenRouterModelVerifiedFreeInCache } from "./openrouter-models";
 import type { ChatRequest, FailedAttempt, ProviderAccount, ProviderName, ProviderResult } from "./types";
 
 const MAX_CONSECUTIVE_4XX_PER_PROVIDER = 2;
+const PAID_ONLY_DEFAULT_PROVIDERS = new Set<ProviderName>(["openai", "anthropic", "openai-compatible"]);
+
+function preDispatchPaidBlockReason(account: ProviderAccount): string | null {
+  const keyId = keyIdForAccount(account);
+  if (isModelMarkedNonFree(account.provider, account.model, keyId)) {
+    return "Blocked runtime non-free or billing-gated model";
+  }
+  if (PAID_ONLY_DEFAULT_PROVIDERS.has(account.provider) && !isModelVerifiedExplicitFree(account.provider, account.model)) {
+    return `Paid-only provider ${account.provider} blocked by zero-paid-models policy`;
+  }
+  if (account.provider === "openrouter") {
+    const cachedFree = isOpenRouterModelVerifiedFreeInCache(account.model);
+    if (cachedFree === false || (cachedFree === null && !account.model.endsWith(":free"))) {
+      return "Paid or unverified OpenRouter model blocked by zero-paid-models policy";
+    }
+  }
+  if (isModelMarkedUnavailable(account.provider, account.model)) {
+    return "Model is currently marked unavailable";
+  }
+  return null;
+}
 
 function isClientOrModelFailure(attempt: Pick<FailedAttempt, "status" | "modelUnavailable">): boolean {
   return Boolean(attempt.modelUnavailable) || attempt.status === 400 || attempt.status === 404 || attempt.status === 410 || attempt.status === 422;
@@ -119,6 +142,31 @@ export async function routeChat(
   }
 
   for (const [index, account] of orderedAccounts.entries()) {
+    const blockedReason = preDispatchPaidBlockReason(account);
+    if (blockedReason) {
+      const attempt: FailedAttempt = {
+        accountId: account.id,
+        keyId: keyIdForAccount(account),
+        provider: account.provider,
+        retryable: false,
+        reason: blockedReason,
+        billingRequired: true,
+      };
+      attempts.push(attempt);
+      const nextAccount = nextEligibleRoute(orderedAccounts, index + 1, providerBadFailures);
+      logRouterEvent("router_failover", {
+        requestId,
+        fromProvider: account.provider,
+        fromModel: account.model,
+        reason: "paid_model_blocked",
+        statusCode: null,
+        errorDetail: blockedReason,
+        latencyMs: 0,
+        nextProvider: nextAccount?.provider ?? null,
+        nextModel: nextAccount?.model ?? null,
+      });
+      continue;
+    }
     if ((providerBadFailures.get(account.provider) ?? 0) >= MAX_CONSECUTIVE_4XX_PER_PROVIDER) {
       continue;
     }
@@ -166,11 +214,12 @@ export async function routeChat(
           accounts,
           keyIdForAccount(account),
           attempt.status === 402 || /paid (?:plan|tier|only|model)/i.test(attempt.errorDetail || ""),
+          { reason: attempt.errorDetail ?? attempt.reason, statusCode: attempt.status },
         );
       }
       if (attempt.modelUnavailable) {
         if (options.onModelUnavailable) options.onModelUnavailable(account);
-        else evictUnavailableModel(account.provider, account.model, accounts);
+        else evictUnavailableModel(account.provider, account.model, accounts, { reason: attempt.errorDetail ?? attempt.reason, statusCode: attempt.status ?? 404, keyId: keyIdForAccount(account) });
       }
       attempts.push(attempt);
       const nextAccount = nextEligibleRoute(orderedAccounts, index + 1, providerBadFailures);
@@ -218,6 +267,32 @@ export async function routeChatStream(
   }
   for (const [index, account] of orderedAccounts.entries()) {
     if (clientSignal.aborted) throw new StreamCancelledError();
+    const blockedReason = preDispatchPaidBlockReason(account);
+    if (blockedReason) {
+      const attempt: FailedAttempt = {
+        accountId: account.id,
+        keyId: keyIdForAccount(account),
+        provider: account.provider,
+        retryable: false,
+        reason: blockedReason,
+        billingRequired: true,
+      };
+      attempts.push(attempt);
+      const nextAccount = nextEligibleRoute(orderedAccounts, index + 1, providerBadFailures);
+      logRouterEvent("router_failover", {
+        requestId,
+        fromProvider: account.provider,
+        fromModel: account.model,
+        reason: "paid_model_blocked",
+        statusCode: null,
+        errorDetail: blockedReason,
+        latencyMs: 0,
+        nextProvider: nextAccount?.provider ?? null,
+        nextModel: nextAccount?.model ?? null,
+      });
+      await callbacks.onFailover?.(attempt);
+      continue;
+    }
     if ((providerBadFailures.get(account.provider) ?? 0) >= MAX_CONSECUTIVE_4XX_PER_PROVIDER) {
       continue;
     }
@@ -285,11 +360,12 @@ export async function routeChatStream(
           accounts,
           keyIdForAccount(account),
           attempt.status === 402 || /paid (?:plan|tier|only|model)/i.test(attempt.errorDetail || ""),
+          { reason: attempt.errorDetail ?? attempt.reason, statusCode: attempt.status },
         );
       }
       if (attempt.modelUnavailable) {
         if (options.onModelUnavailable) options.onModelUnavailable(account);
-        else evictUnavailableModel(account.provider, account.model, accounts);
+        else evictUnavailableModel(account.provider, account.model, accounts, { reason: attempt.errorDetail ?? attempt.reason, statusCode: attempt.status ?? 404, keyId: keyIdForAccount(account) });
       }
       attempts.push(attempt);
       if (partialText) {
@@ -342,8 +418,88 @@ export async function compareChat(
   const requestId = options.requestId || randomUUID();
   const timeoutMs = options.timeoutMs ?? compareTimeoutMs;
   const orderedAccounts = tracker.selectRoutes(accounts, request.preferredAccountId, Date.now(), { escalateToGemini: request.escalateToGemini });
-  const selected = orderedAccounts.slice(0, 3);
-  return Promise.all(selected.map(async (account) => {
+  const preEligible = orderedAccounts.filter((account) => !preDispatchPaidBlockReason(account));
+  const poolToRank = preEligible.length ? preEligible : orderedAccounts;
+  const fastFirst = [
+    ...poolToRank.filter((account) => !isUltraLargeSlowModel(account.model)),
+    ...poolToRank.filter((account) => isUltraLargeSlowModel(account.model)),
+  ];
+
+  // Pick up to 3 distinct provider slots first (deprioritizing huge slow models), then fill remaining slots
+  const selected: ProviderAccount[] = [];
+  const usedProviders = new Set<ProviderName>();
+  const claimedModels = new Set<string>();
+  const modelKey = (account: ProviderAccount) => `${account.provider}:${account.model}`;
+
+  for (const account of fastFirst) {
+    if (selected.length >= 3) break;
+    if (usedProviders.has(account.provider) || claimedModels.has(modelKey(account))) continue;
+    selected.push(account);
+    usedProviders.add(account.provider);
+    claimedModels.add(modelKey(account));
+  }
+  for (const account of fastFirst) {
+    if (selected.length >= 3) break;
+    if (claimedModels.has(modelKey(account))) continue;
+    selected.push(account);
+    claimedModels.add(modelKey(account));
+  }
+
+  const claimReplacement = (failedProvider: ProviderName): ProviderAccount | null => {
+    const sameProvider = fastFirst.find(
+      (candidate) => candidate.provider === failedProvider && !claimedModels.has(modelKey(candidate)) && !preDispatchPaidBlockReason(candidate),
+    );
+    if (sameProvider) {
+      claimedModels.add(modelKey(sameProvider));
+      return sameProvider;
+    }
+    const diffProvider = fastFirst.find(
+      (candidate) => !usedProviders.has(candidate.provider) && !claimedModels.has(modelKey(candidate)) && !preDispatchPaidBlockReason(candidate),
+    );
+    if (diffProvider) {
+      usedProviders.add(diffProvider.provider);
+      claimedModels.add(modelKey(diffProvider));
+      return diffProvider;
+    }
+    const anyRemaining = fastFirst.find(
+      (candidate) => !claimedModels.has(modelKey(candidate)) && !preDispatchPaidBlockReason(candidate),
+    );
+    if (anyRemaining) {
+      claimedModels.add(modelKey(anyRemaining));
+      return anyRemaining;
+    }
+    return null;
+  };
+
+  type SlotOutcome =
+    | { ok: true; provider: ProviderName; accountId: string; model: string; text: string; usage?: ProviderResult["usage"]; finishReason?: string; latencyMs: number }
+    | { ok: false; provider: ProviderName; accountId: string; model: string; latencyMs: number; status?: number; reason: string };
+
+  const attemptOne = async (account: ProviderAccount): Promise<{ outcome: SlotOutcome; retryableSlotFailure: boolean }> => {
+    const blockedReason = preDispatchPaidBlockReason(account);
+    if (blockedReason) {
+      logRouterEvent("compare_error", {
+        requestId,
+        provider: account.provider,
+        keyLabel: safeMaskedKeyLabel(account),
+        model: account.model,
+        reason: "paid_model_blocked",
+        statusCode: null,
+        errorDetail: blockedReason,
+        latencyMs: 0,
+      });
+      return {
+        outcome: {
+          ok: false as const,
+          provider: account.provider,
+          accountId: account.id,
+          model: account.model,
+          latencyMs: 0,
+          reason: blockedReason,
+        },
+        retryableSlotFailure: false,
+      };
+    }
     logRouterEvent("compare_attempt", {
       requestId,
       provider: account.provider,
@@ -359,7 +515,7 @@ export async function compareChat(
       const latencyMs = Date.now() - startedAt;
       recordProviderAttempt(account.provider, true, latencyMs);
       tracker.recordSuccess(account, result, workspaceId);
-      return { ok: true as const, ...result, latencyMs };
+      return { outcome: { ok: true as const, ...result, latencyMs }, retryableSlotFailure: false };
     } catch (error) {
       const latencyMs = Date.now() - startedAt;
       recordProviderAttempt(account.provider, false, latencyMs);
@@ -375,11 +531,12 @@ export async function compareChat(
           accounts,
           keyIdForAccount(account),
           attempt.status === 402 || /paid (?:plan|tier|only|model)/i.test(attempt.errorDetail || ""),
+          { reason: attempt.errorDetail ?? attempt.reason, statusCode: attempt.status },
         );
       }
       if (attempt.modelUnavailable) {
         if (options.onModelUnavailable) options.onModelUnavailable(account);
-        else evictUnavailableModel(account.provider, account.model, accounts);
+        else evictUnavailableModel(account.provider, account.model, accounts, { reason: attempt.errorDetail ?? attempt.reason, statusCode: attempt.status ?? 404, keyId: keyIdForAccount(account) });
       }
       logRouterEvent("compare_error", {
         requestId,
@@ -392,16 +549,31 @@ export async function compareChat(
         latencyMs,
       });
       return {
-        ok: false as const,
-        provider: account.provider,
-        accountId: account.id,
-        model: account.model,
-        latencyMs,
-        status: classified.status,
-        reason: classified.reason,
+        outcome: {
+          ok: false as const,
+          provider: account.provider,
+          accountId: account.id,
+          model: account.model,
+          latencyMs,
+          status: classified.status,
+          reason: classified.reason,
+        },
+        retryableSlotFailure: Boolean(attempt.modelUnavailable || attempt.billingRequired),
       };
     } finally {
       clearTimeout(timer);
     }
+  };
+
+  return Promise.all(selected.map(async (account) => {
+    const first = await attemptOne(account);
+    if (!first.outcome.ok && first.retryableSlotFailure) {
+      const replacement = claimReplacement(account.provider);
+      if (replacement) {
+        const retried = await attemptOne(replacement);
+        return retried.outcome;
+      }
+    }
+    return first.outcome;
   }));
 }

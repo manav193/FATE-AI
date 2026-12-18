@@ -9,7 +9,7 @@ import type { ProviderAccount } from "./types";
 const accounts: ProviderAccount[] = [
   {
     id: "primary",
-    provider: "openai",
+    provider: "groq",
     apiKey: "test-primary-key",
     model: "test-model",
     priority: 10,
@@ -17,7 +17,7 @@ const accounts: ProviderAccount[] = [
   },
   {
     id: "standby",
-    provider: "openai",
+    provider: "groq",
     apiKey: "test-standby-key",
     model: "test-model",
     priority: 20,
@@ -592,7 +592,7 @@ test("compareChat logs redacted compare_attempt/compare_error and auto-evicts 40
 
   const pool: ProviderAccount[] = [
     { id: "groq-dep", keyId: "env:groq:k1", label: "groq-primary", provider: "groq", apiKey: secret, model: "llama-3.1-8b-retired", priority: 10, enabled: true },
-    { id: "or-paid", keyId: "env:or:k1", label: "or-primary", provider: "openrouter", apiKey: "sk-or-compare-secret", model: "vendor/paid-in-compare", priority: 20, enabled: true },
+    { id: "cb-paid", keyId: "env:cb:k1", label: "cerebras-primary", provider: "cerebras", apiKey: "cb-compare-secret", model: "cerebras-paid-in-compare", priority: 20, enabled: true },
     { id: "nv-ok", keyId: "env:nv:k1", label: "nvidia-primary", provider: "nvidia", apiKey: "nvapi-compare-secret", model: "live-nvidia-model", priority: 30, enabled: true },
   ];
 
@@ -604,7 +604,7 @@ test("compareChat logs redacted compare_attempt/compare_error and auto-evicts 40
     if (url.includes("api.groq.com")) {
       return new Response(JSON.stringify({ error: { message: `Model deprecated using ${secret}` } }), { status: 404 });
     }
-    if (url.includes("openrouter.ai")) {
+    if (url.includes("api.cerebras.ai")) {
       return new Response(JSON.stringify({ error: { message: "Payment required for paid model" } }), { status: 402 });
     }
     return new Response(JSON.stringify({ choices: [{ message: { content: "compare ok" } }] }), { status: 200 });
@@ -624,7 +624,7 @@ test("compareChat logs redacted compare_attempt/compare_error and auto-evicts 40
     assert.equal(results[1]?.ok, false);
     assert.equal(results[2]?.ok, true);
     assert.equal(isModelMarkedUnavailable("groq", "llama-3.1-8b-retired"), true);
-    assert.equal(isModelMarkedNonFree("openrouter", "vendor/paid-in-compare", "env:or:k1"), true);
+    assert.equal(isModelMarkedNonFree("cerebras", "cerebras-paid-in-compare", "env:cb:k1"), true);
 
     assert.equal(logs.some((l) => l.includes(secret)), false);
     const parsed = logs.map((l) => { try { return JSON.parse(l) as Record<string, unknown>; } catch { return null; } }).filter((v): v is Record<string, unknown> => Boolean(v));
@@ -637,6 +637,47 @@ test("compareChat logs redacted compare_attempt/compare_error and auto-evicts 40
   } finally {
     globalThis.fetch = originalFetch;
     console.info = originalInfo;
+    resetUnifiedModelCatalogCacheForTests();
+  }
+});
+
+test("compareChat deprioritizes huge slow models and retries a 404 slot once with a healthy replacement", async () => {
+  const originalFetch = globalThis.fetch;
+  resetUnifiedModelCatalogCacheForTests();
+  const attemptedModels: string[] = [];
+
+  const pool: ProviderAccount[] = [
+    { id: "groq-dead", keyId: "env:groq:k1", label: "groq-1", provider: "groq", apiKey: "gsk-compare", model: "llama-3.1-8b-instant", priority: 10, enabled: true },
+    { id: "or-huge", keyId: "env:or:k1", label: "or-huge", provider: "openrouter", apiKey: "sk-or-fast", model: "nvidia/nemotron-3-ultra-550b-a55b:free", priority: 20, enabled: true },
+    { id: "or-fast", keyId: "env:or:k2", label: "or-fast", provider: "openrouter", apiKey: "sk-or-fast", model: "google/gemma-4-26b-a4b-it:free", priority: 25, enabled: true },
+    { id: "nv-ok", keyId: "env:nv:k1", label: "nv-1", provider: "nvidia", apiKey: "nvapi-ok", model: "nvidia/nemotron-3.5-bolt-e4b", priority: 30, enabled: true },
+    { id: "groq-ok", keyId: "env:groq:k1", label: "groq-1", provider: "groq", apiKey: "gsk-compare", model: "allam-2-7b", priority: 40, enabled: true },
+  ];
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const payload = JSON.parse(String(init?.body || "{}")) as { model?: string };
+    const model = payload.model || "";
+    attemptedModels.push(model);
+    if (url.includes("api.groq.com") && model === "llama-3.1-8b-instant") {
+      return new Response(JSON.stringify({ error: { message: "The model llama-3.1-8b-instant has been decommissioned" } }), { status: 404 });
+    }
+    return new Response(JSON.stringify({ choices: [{ message: { content: `ok from ${model}` } }] }), { status: 200 });
+  };
+
+  try {
+    const results = await compareChat(pool, { messages: [{ role: "user", content: "compare speed" }] }, new LimitsTracker());
+    assert.equal(results.length, 3);
+    assert.equal(results.every((item) => item.ok), true);
+    // Card 1: groq-dead hit 404 and retried with groq-ok (allam-2-7b)
+    assert.equal(results[0]?.model, "allam-2-7b");
+    // Card 2: OpenRouter picked fast gemma-4-26b-a4b-it:free instead of slow 550b ultra!
+    assert.equal(results[1]?.model, "google/gemma-4-26b-a4b-it:free");
+    // Card 3: nvidia fast model
+    assert.equal(results[2]?.model, "nvidia/nemotron-3.5-bolt-e4b");
+    assert.equal(attemptedModels.includes("nvidia/nemotron-3-ultra-550b-a55b:free"), false);
+  } finally {
+    globalThis.fetch = originalFetch;
     resetUnifiedModelCatalogCacheForTests();
   }
 });

@@ -13,8 +13,8 @@ async function withStreamingServer(providerFetch: typeof fetch, run: (port: numb
   const originalFetch = globalThis.fetch;
   for (const name of environmentNames) delete process.env[name];
   if(configuredConcurrency)process.env.FATE_CHAT_CONCURRENCY_PER_USER=configuredConcurrency;
-  process.env.OPENAI_API_KEY = "test-openai-key";
-  process.env.OPENAI_MODEL = "test-model";
+  process.env.GROQ_API_KEY = "test-groq-key";
+  process.env.GROQ_MODEL = "test-model";
   globalThis.fetch = providerFetch;
   const server = createApp(conversations?{conversations}:{}).listen(0);
   await new Promise<void>((resolve) => server.once("listening", resolve));

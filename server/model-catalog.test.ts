@@ -89,9 +89,9 @@ test("merges OpenRouter, Gemini, OpenAI-compatible, and local Ollama models with
     assert.equal(llama?.loaded, false);
 
     // Discovered Gemini model routes cleanly across configured keys with fallback
-    const routes = await routingAccounts("chat", "discover:gemini:gemini-2.5-pro", accounts);
+    const routes = await routingAccounts("chat", "discover:gemini:gemini-2.5-flash", accounts);
     assert.equal(routes[0].provider, "gemini");
-    assert.equal(routes[0].model, "gemini-2.5-pro");
+    assert.equal(routes[0].model, "gemini-2.5-flash");
     assert.ok(routes.length > 1);
   } finally {
     globalThis.fetch = originalFetch;
@@ -349,7 +349,7 @@ test("ranks higher generic model versions first and keeps evicted 404 models exc
           { name: "models/gemini-2.5-flash-preview", supportedGenerationMethods: ["generateContent"] },
           { name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] },
           { name: "models/gemini-3.5-flash-lite", supportedGenerationMethods: ["generateContent"] },
-          { name: "models/gemini-3.0-pro", supportedGenerationMethods: ["generateContent"] },
+          { name: "models/gemini-3.0-flash", supportedGenerationMethods: ["generateContent"] },
         ],
       }), { status: 200 });
     }
@@ -360,7 +360,7 @@ test("ranks higher generic model versions first and keeps evicted 404 models exc
     const initialRoutes = await routingAccounts("chat", undefined, accounts, undefined, { escalateToGemini: true });
     assert.deepEqual(initialRoutes.map((r) => r.model), [
       "gemini-3.5-flash-lite",
-      "gemini-3.0-pro",
+      "gemini-3.0-flash",
       "gemini-2.5-flash",
     ]);
 
@@ -370,7 +370,7 @@ test("ranks higher generic model versions first and keeps evicted 404 models exc
     await getUnifiedModelCatalog(accounts, { forceRefresh: true, probeOllama: false });
     const nextRoutes = await routingAccounts("chat", undefined, accounts, undefined, { escalateToGemini: true });
     assert.equal(nextRoutes.some((r) => r.model === "gemini-3.5-flash-lite"), false);
-    assert.equal(nextRoutes[0]?.model, "gemini-3.0-pro");
+    assert.equal(nextRoutes[0]?.model, "gemini-3.0-flash");
   } finally {
     globalThis.fetch = originalFetch;
     resetUnifiedModelCatalogCacheForTests();
