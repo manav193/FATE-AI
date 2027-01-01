@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import type { WorkspaceView } from "./types";
 import { commandActuallyPassed, taskAfterSubmission, terminalCommandStates } from "./agent-state";
+import { compareSelectionSummary, MAX_COMPARE_MODELS, pruneCompareSelection, toggleCompareSelection } from "./compare-state";
 import { filterCatalogModels, modelsForPreset, uniqueCatalogProviders, type ModelCapability, type ModelPreset } from "./model-catalog";
 import { consumeChatSse, finalStreamText } from "./chat-stream";
 import { archiveConversation,conversationTitle, createConversation as createStoredConversation, deleteAllConversations, deleteConversation as deleteStoredConversation,exportConversation,exportWorkspace, importLegacyConversations, listConversations, loadConversation, normalizeLegacyConversations, persistenceFailure, renameConversation as renameStoredConversation, saveConversation, searchConversations, type StoredConversation, type StoredMessage, type StoredRoute } from "./conversations-api";
@@ -471,11 +472,71 @@ function LimitsAndKeysView() {
 
 function CompareModels({ providers, initialPrompt, escalateToGemini, onUse }: { providers: RuntimeProvider[]; initialPrompt: string; escalateToGemini: boolean; onUse: (text: string) => void }) {
   const [prompt, setPrompt] = useState(initialPrompt || "Explain the strongest launch strategy for FATE AI.");
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [results, setResults] = useState<ComparisonResult[]>([]);
   const [loading, setLoading] = useState(false);
   const inFlight = useRef(false);
-  async function run(event?: FormEvent) { event?.preventDefault(); if (!prompt.trim() || loading || inFlight.current || !providers.length) return; inFlight.current = true; setLoading(true); setResults([]); try { const response = await apiFetch("/api/compare", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ messages: [{ role: "user", content: prompt.trim() }], escalateToGemini }) }); const body = await parseApiJson<{ results?: ComparisonResult[] }>(response, "Comparison failed"); if (!body.results) throw new Error(body.error || "Comparison failed"); setResults(body.results); } catch (error) { setResults([{ ok: false, provider: "router", accountId: "router", model: "—", latencyMs: 0, reason: error instanceof Error ? error.message : "Comparison failed" }]); } finally { inFlight.current = false; setLoading(false); } }
-  return <div className="page-scroll"><div className="page-title"><div><span className="eyebrow">SIDE-BY-SIDE</span><h2>Compare models</h2><p>One prompt, up to three configured accounts, real parallel responses.</p></div></div><form className="comparison-prompt" onSubmit={run}><Command size={18} /><input value={prompt} onChange={(event) => setPrompt(event.target.value)} aria-label="Comparison prompt" /><button disabled={loading || !providers.length}>{loading ? <Activity className="spin" size={17} /> : <ArrowUp size={17} />}</button></form>{!results.length && <div className="compare-empty"><SplitSquareVertical size={28} /><h3>{providers.length > 1 ? "Ready to compare" : providers.length === 1 ? "One route is connected" : "No routes connected"}</h3><p>{providers.length > 1 ? "Send the prompt to compare tone, accuracy, and speed." : "Add more provider accounts for a useful side-by-side comparison."}</p></div>}<div className="comparison-grid">{results.map((result) => <article className={"comparison-card " + (!result.ok ? "failed" : "")} key={result.accountId}><header><ProviderMark provider={result.provider} /><div><strong>{result.model}</strong><span>{result.provider.toUpperCase()} · {result.accountId}</span></div><i className={result.ok ? "status-dot healthy" : "status-dot offline"} /></header><p>{result.ok ? result.text : result.reason}</p><footer><span>{result.latencyMs} ms</span>{result.ok && result.text && <button onClick={() => onUse(result.text!)}>Continue in chat</button>}</footer></article>)}</div></div>;
+  useEffect(() => {
+    setSelectedIds((current) => pruneCompareSelection(current, providers.map((provider) => provider.id)));
+  }, [providers]);
+  async function run(event?: FormEvent) {
+    event?.preventDefault();
+    if (!prompt.trim() || loading || inFlight.current || !providers.length) return;
+    inFlight.current = true;
+    setLoading(true);
+    setResults([]);
+    try {
+      const response = await apiFetch("/api/compare", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          messages: [{ role: "user", content: prompt.trim() }],
+          escalateToGemini,
+          ...(selectedIds.length ? { accountIds: selectedIds } : {}),
+        }),
+      });
+      const body = await parseApiJson<{ results?: ComparisonResult[] }>(response, "Comparison failed");
+      if (!body.results) throw new Error(body.error || "Comparison failed");
+      setResults(body.results);
+    } catch (error) {
+      setResults([{ ok: false, provider: "router", accountId: "router", model: "—", latencyMs: 0, reason: error instanceof Error ? error.message : "Comparison failed" }]);
+    } finally {
+      inFlight.current = false;
+      setLoading(false);
+    }
+  }
+  return <div className="page-scroll">
+    <div className="page-title"><div><span className="eyebrow">SIDE-BY-SIDE</span><h2>Compare models</h2><p>One prompt, up to three configured accounts, real parallel responses.</p></div></div>
+    <form className="comparison-prompt" onSubmit={run}><Command size={18} /><input value={prompt} onChange={(event) => setPrompt(event.target.value)} aria-label="Comparison prompt" /><button disabled={loading || !providers.length}>{loading ? <Activity className="spin" size={17} /> : <ArrowUp size={17} />}</button></form>
+    {providers.length > 0 && <div className="compare-picker" role="group" aria-label="Select models to compare">
+      <div className="compare-picker-header">
+        <span>Models to compare · <b>{compareSelectionSummary(selectedIds.length, providers.length)}</b></span>
+        {selectedIds.length > 0 && <button type="button" className="compare-picker-reset" disabled={loading} onClick={() => setSelectedIds([])}>Reset to auto</button>}
+      </div>
+      <div className="compare-picker-list">
+        {providers.map((provider) => {
+          const isSelected = selectedIds.includes(provider.id);
+          const atLimit = !isSelected && selectedIds.length >= MAX_COMPARE_MODELS;
+          return <button
+            type="button"
+            key={provider.id}
+            className={`compare-model-chip${isSelected ? " active" : ""}`}
+            aria-pressed={isSelected}
+            disabled={loading || atLimit}
+            title={atLimit ? `Up to ${MAX_COMPARE_MODELS} models can be compared at once` : `${provider.provider.toUpperCase()} · ${provider.model}`}
+            onClick={() => setSelectedIds((current) => toggleCompareSelection(current, provider.id))}
+          >
+            <i className="compare-chip-dot" style={{ background: providerColor(provider.provider) }} />
+            <span>{provider.provider.toUpperCase()}</span>
+            <strong>{provider.model}</strong>
+            {isSelected && <Check size={12} />}
+          </button>;
+        })}
+      </div>
+    </div>}
+    {!results.length && <div className="compare-empty"><SplitSquareVertical size={28} /><h3>{providers.length > 1 ? "Ready to compare" : providers.length === 1 ? "One route is connected" : "No routes connected"}</h3><p>{providers.length > 1 ? "Send the prompt to compare tone, accuracy, and speed." : "Add more provider accounts for a useful side-by-side comparison."}</p></div>}
+    <div className="comparison-grid">{results.map((result) => <article className={"comparison-card " + (!result.ok ? "failed" : "")} key={result.accountId}><header><ProviderMark provider={result.provider} /><div><strong>{result.model}</strong><span>{result.provider.toUpperCase()} · {result.accountId}</span></div><i className={result.ok ? "status-dot healthy" : "status-dot offline"} /></header><p>{result.ok ? result.text : result.reason}</p><footer><span>{result.latencyMs} ms</span>{result.ok && result.text && <button onClick={() => onUse(result.text!)}>Continue in chat</button>}</footer></article>)}</div>
+  </div>;
 }
 
 function UsageView({ usage, onRefresh }: { usage: Usage | null; onRefresh: () => void }) {
