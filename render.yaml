@@ -1,0 +1,39 @@
+services:
+  - type: web
+    name: fate-ai
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: FATE_TRUST_PROXY
+        value: "1"
+      - key: OLLAMA_ENABLED
+        value: "false"
+      - key: ALLOWED_ORIGINS
+        value: https://fate-ai-virid.vercel.app,https://fate-ai-*.vercel.app
+      - key: FATE_MASTER_ENCRYPTION_KEY
+        sync: false
+      - key: FATE_PRIVACY_HASH_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      - key: NVIDIA_API_KEY
+        sync: false
+      - key: SAMBANOVA_API_KEY
+        sync: false
+      - key: CEREBRAS_API_KEY
+        sync: false
+      - key: MISTRAL_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false

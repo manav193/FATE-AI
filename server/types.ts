@@ -75,6 +75,7 @@ export interface FailedAttempt {
   errorDetail?: string;
   modelUnavailable?: boolean;
   billingRequired?: boolean;
+  tokenLimitExceeded?: boolean;
   retryAfterMs?: number;
   headers?: RateLimitHeadersSnapshot;
 }

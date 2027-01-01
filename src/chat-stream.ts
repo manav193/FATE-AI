@@ -1,4 +1,4 @@
-import { apiFetch } from "./auth-api";
+import { parseApiJson } from "./auth-api";
 
 export type ChatStreamEventName="generation_started"|"route_selected"|"token_delta"|"reasoning_status"|"usage"|"route_failed"|"generation_completed"|"generation_cancelled"|"generation_error";
 export interface ChatStreamEvent<T = Record<string, unknown>> { event: ChatStreamEventName|string; data: T }
@@ -9,7 +9,7 @@ export function finalStreamText(partial: string, complete: string | undefined) {
 
 export async function consumeChatSse(response: Response, onEvent: (event: ChatStreamEvent) => void, signal?: AbortSignal) {
   if (!response.ok) {
-    const body = await response.json().catch(() => ({})) as { error?: string };
+    const body = await parseApiJson<{ error?: string }>(response, `Streaming request failed (${response.status})`);
     throw new Error(body.error || `Streaming request failed (${response.status})`);
   }
   if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) throw new Error("Server returned a non-streaming response");

@@ -1,7 +1,5 @@
-import { mkdirSync } from "node:fs";
-import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { databaseFilePath } from "./config";
+import { databaseFilePath, resolveWritableDatabasePath } from "./config";
 import { applyConversationMigrations } from "./conversation-migrations";
 import { stableId,timestamp,type BeginGenerationInput,type ConversationListOptions,type ConversationPage,type ConversationRecord,type ConversationRepository,type ConversationSummary,type FinalizeGenerationInput,type GenerationRecord,type ImportResult,type MessagePageOptions,type PersistedMessage,type RouteAttemptInput,type RouteAttemptRecord,type WorkspaceRecord } from "./conversations";
 
@@ -19,7 +17,7 @@ function attempt(row:AttemptRow):RouteAttemptRecord{return{id:row.id,generationI
 
 export class SqliteConversationRepository implements ConversationRepository{
   readonly database:DatabaseSync;private migrationError:unknown=null;private versions:number[]=[];
-  constructor(filename:string){if(filename!==":memory:")mkdirSync(path.dirname(path.resolve(filename)),{recursive:true});this.database=new DatabaseSync(filename);this.database.exec("PRAGMA foreign_keys=ON;PRAGMA journal_mode=WAL;PRAGMA busy_timeout=5000;");try{this.versions=applyConversationMigrations(this.database);const now=timestamp();this.database.exec("BEGIN IMMEDIATE");try{this.database.prepare("UPDATE generations SET status='interrupted',completed_at=? WHERE status='streaming'").run(now);this.database.prepare("UPDATE messages SET status='interrupted',is_error=1,updated_at=?,recovery=COALESCE(recovery,'Generation interrupted when the server stopped.') WHERE status='streaming'").run(now);this.database.exec("COMMIT");}catch(error){this.database.exec("ROLLBACK");throw error;}}catch(error){this.migrationError=error;}}
+  constructor(filename:string){const resolved=resolveWritableDatabasePath(filename);this.database=new DatabaseSync(resolved);this.database.exec("PRAGMA foreign_keys=ON;PRAGMA journal_mode=WAL;PRAGMA busy_timeout=5000;");try{this.versions=applyConversationMigrations(this.database);const now=timestamp();this.database.exec("BEGIN IMMEDIATE");try{this.database.prepare("UPDATE generations SET status='interrupted',completed_at=? WHERE status='streaming'").run(now);this.database.prepare("UPDATE messages SET status='interrupted',is_error=1,updated_at=?,recovery=COALESCE(recovery,'Generation interrupted when the server stopped.') WHERE status='streaming'").run(now);this.database.exec("COMMIT");}catch(error){this.database.exec("ROLLBACK");throw error;}}catch(error){this.migrationError=error;}}
   private assertReady(){if(this.migrationError)throw new Error("Conversation database migrations are unavailable");}
   ready(){return !this.migrationError;}
   migrationVersions(){return [...this.versions];}

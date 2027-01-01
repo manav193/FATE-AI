@@ -1,4 +1,12 @@
 {
+  "headers": [
+    {
+      "source": "/api/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-store, no-transform" }
+      ]
+    }
+  ],
   "rewrites": [
     { "source": "/api/(.*)", "destination": "https://fate-ai-cecm.onrender.com/api/$1" },
     { "source": "/(.*)", "destination": "/index.html" }

@@ -17,10 +17,10 @@ import { compareChat, NoRouteError, routeChat, routeChatStream, StreamCancelledE
 import { encodeSse } from "./sse";
 import { conversationRepository } from "./sqlite-conversations";
 import type { ConversationRepository, PersistedMessage } from "./conversations";
-import { clearCookieOptions, configuredCorsOrigins, cookieOptions, isAllowedOrigin, rateLimit, requireAuth, requireCsrf,requireJson, sessionCookieName, sessionToken, trustProxySetting } from "./security";
+import { clearCookieOptions, configuredCorsOrigins, configuredOriginPatterns, cookieOptions, equalSecret, hasConfiguredCorsOrigins, isAllowedOrigin, isConfiguredCorsOrigin, rateLimit, requireAuth, requireCsrf, requireJson, sessionCookieName, sessionToken, trustProxySetting } from "./security";
 import { securityStore,SecurityStore } from "./security-store";
 import { executeProvider } from "./adapters";
-import { chatConcurrencyLimit, defaultProviderBaseUrls, loadProviderAccounts, streamCheckpointMs } from "./config";
+import { chatConcurrencyLimit, defaultProviderBaseUrls, loadProviderAccounts, providerTotalTimeoutMs, streamCheckpointMs } from "./config";
 import type { ChatStreamEventName, ProviderName } from "./types";
 
 const messageSchema = z.object({
@@ -31,10 +31,11 @@ const messageSchema = z.object({
 const chatSchema = z.object({
   messages: z.array(messageSchema).min(1).max(100),
   temperature: z.number().min(0).max(2).optional(),
+  maxTokens: z.number().int().min(64).max(16_384).optional(),
   preferredAccountId: z.string().trim().min(1).max(200).optional(),
   escalateToGemini: z.boolean().optional(),
   conversationId:z.string().uuid().optional(),userMessageId:z.string().uuid().optional(),assistantMessageId:z.string().uuid().optional(),
-}).superRefine((value,context)=>{const ids=[value.conversationId,value.userMessageId,value.assistantMessageId];if(ids.some(Boolean)&&!ids.every(Boolean))context.addIssue({code:z.ZodIssueCode.custom,message:"Conversation and message IDs must be provided together"});});
+}).superRefine((value,context)=>{const ids=[value.conversationId,value.userMessageId,value.assistantMessageId];if(ids.some(Boolean)&&!ids.every(Boolean))context.addIssue({code:"custom",message:"Conversation and message IDs must be provided together"});});
 
 const agentSchema = z.object({
   task: z.string().trim().min(3).max(4_000),
@@ -58,7 +59,7 @@ const workspaceNameSchema=z.string().trim().min(1).max(80).regex(/^[^\u0000-\u00
 const roleSchema=z.enum(["owner","admin","member","viewer"]);
 const providerNameSchema = z.enum(["openrouter","groq","openai","gemini","anthropic","cerebras","mistral","cloudflare","nvidia","sambanova","ollama","openai-compatible"]);
 const optionalLimitSchema = z.number().int().positive().max(1_000_000).nullable().optional();
-const vaultCreateSchema = z.object({ provider:providerNameSchema,label:z.string().trim().min(1).max(80),apiKey:z.string().trim().max(500).default(""),model:z.string().trim().min(1).max(240),priority:z.number().int().min(0).max(10000),enabled:z.boolean().default(true),baseUrl:z.string().trim().max(500).optional(),rpmLimit:optionalLimitSchema,rpdLimit:optionalLimitSchema,tpmLimit:optionalLimitSchema }).strict().superRefine((value,context)=>{if(value.provider!=="ollama"&&value.apiKey.length<8)context.addIssue({code:z.ZodIssueCode.custom,path:["apiKey"],message:"API key must be at least 8 characters"});});
+const vaultCreateSchema = z.object({ provider:providerNameSchema,label:z.string().trim().min(1).max(80),apiKey:z.string().trim().max(500).default(""),model:z.string().trim().min(1).max(240),priority:z.number().int().min(0).max(10000),enabled:z.boolean().default(true),baseUrl:z.string().trim().max(500).optional(),rpmLimit:optionalLimitSchema,rpdLimit:optionalLimitSchema,tpmLimit:optionalLimitSchema }).strict().superRefine((value,context)=>{if(value.provider!=="ollama"&&value.apiKey.length<8)context.addIssue({code:"custom",path:["apiKey"],message:"API key must be at least 8 characters"});});
 const vaultUpdateSchema = z.object({label:z.string().trim().min(1).max(80),model:z.string().trim().min(1).max(240),priority:z.number().int().min(0).max(10000),enabled:z.boolean(),baseUrl:z.string().trim().max(500),rpmLimit:optionalLimitSchema,rpdLimit:optionalLimitSchema,tpmLimit:optionalLimitSchema}).partial().strict();
 async function verifiedUsageCost(result:{provider:string;model:string;usage?:{inputTokens?:number;outputTokens?:number}}){if(result.provider!=="openrouter"||!result.usage)return{};const metadata=(await getOpenRouterModelCatalog()).models.find((model)=>model.id===result.model);if(!metadata||metadata.promptPricePerToken===null||metadata.completionPricePerToken===null||result.usage.inputTokens===undefined||result.usage.outputTokens===undefined)return{};return{estimatedCostUsd:result.usage.inputTokens*metadata.promptPricePerToken+result.usage.outputTokens*metadata.completionPricePerToken,pricingVerified:true};}
 
@@ -71,7 +72,7 @@ export function createApp(dependencies: { conversations?: ConversationRepository
   app.disable("x-powered-by");
   app.set("trust proxy", trustProxySetting());
   app.use((request,response,next)=>{const requestId=request.header("x-request-id")?.slice(0,100)||randomUUID();response.locals.requestId=requestId;response.setHeader("x-request-id",requestId);const started=Date.now();response.once("finish",()=>{console.info(JSON.stringify({level:"info",event:"http_request",requestId,method:request.method,path:request.path,status:response.statusCode,durationMs:Date.now()-started}));});next();});
-  app.use(helmet({ crossOriginResourcePolicy: { policy: "same-origin" }, contentSecurityPolicy: { directives: { defaultSrc:["'self'"],scriptSrc:["'self'"],styleSrc:["'self'","'unsafe-inline'"],imgSrc:["'self'","data:"],connectSrc:["'self'", ...configuredCorsOrigins()] } } }));
+  app.use(helmet({ crossOriginResourcePolicy: { policy: hasConfiguredCorsOrigins() ? "cross-origin" : "same-origin" }, contentSecurityPolicy: { directives: { defaultSrc:["'self'"],scriptSrc:["'self'"],styleSrc:["'self'","'unsafe-inline'"],imgSrc:["'self'","data:"],connectSrc:["'self'", ...configuredCorsOrigins(), ...configuredOriginPatterns().map((pattern) => pattern.cspSource)] } } }));
   app.use((request,response,next)=>{
     const origin=request.header("origin");
     if(!origin){next();return;}
@@ -80,10 +81,9 @@ export function createApp(dependencies: { conversations?: ConversationRepository
       response.status(403).json({error:check.valid?"Origin is not allowed":"Request origin is invalid",requestId:response.locals.requestId});
       return;
     }
-    const configured=configuredCorsOrigins();
     const host=request.header("host");
-    const isCrossOrigin=Boolean(host&&new URL(origin).host!==host);
-    if(isCrossOrigin||configured.includes(origin)){
+    const isCrossOrigin=Boolean(host&&new URL(origin).host.toLowerCase()!==host.toLowerCase());
+    if(isCrossOrigin||isConfiguredCorsOrigin(origin)){
       response.setHeader("access-control-allow-origin",origin);
       response.setHeader("vary","origin");
       response.setHeader("access-control-allow-credentials","true");
@@ -111,9 +111,9 @@ export function createApp(dependencies: { conversations?: ConversationRepository
   const loginRate=rateLimit({windowMs:15*60_000,max:Number(process.env.FATE_LOGIN_RATE_LIMIT||10),keyPrefix:"login",key:identityKey});
   const sessionContext=(request:express.Request)=>({userAgent:request.header("user-agent"),ip:request.ip||request.socket.remoteAddress,idleMs:Number(process.env.FATE_SESSION_IDLE_MINUTES||60)*60_000});
   app.post("/api/auth/register",registerRate,(request,response)=>{const parsed=credentialsSchema.extend({displayName:z.string().trim().min(1).max(80)}).safeParse(request.body);if(!parsed.success){response.status(400).json({error:"Registration could not be completed"});return;}try{const user=security.createUser(parsed.data.email,parsed.data.displayName,parsed.data.password);const created=security.createSession(user.id,cookieOptions().maxAge,sessionContext(request));response.cookie(sessionCookieName,created.token,cookieOptions());security.audit(user.id,"auth.register","user",user.id,response.locals.requestId||"",{},created.session.workspace.id);response.status(201).json({user,workspace:created.session.workspace,csrfToken:created.session.csrfToken,expiresAt:created.session.expiresAt});}catch{response.status(400).json({error:"Registration could not be completed",requestId:response.locals.requestId});}});
-  app.post("/api/auth/login",loginRate,(request,response)=>{const parsed=credentialsSchema.omit({displayName:true}).safeParse(request.body);if(!parsed.success){response.status(401).json({error:"Invalid email or password"});return;}const user=security.authenticate(parsed.data.email,parsed.data.password);if(!user){response.status(401).json({error:"Invalid email or password"});return;}security.deleteSession(sessionToken(request));const created=security.createSession(user.id,cookieOptions().maxAge,sessionContext(request));response.cookie(sessionCookieName,created.token,cookieOptions());security.audit(user.id,"auth.login","session",created.session.id,response.locals.requestId||"",{},created.session.workspace.id);response.json({user,workspace:created.session.workspace,csrfToken:created.session.csrfToken,expiresAt:created.session.expiresAt});});
-  app.get("/api/auth/session",(request,response)=>{const session=security.session(sessionToken(request));if(!session){response.status(401).json({error:"Authentication required"});return;}response.json({user:session.user,workspace:session.workspace,csrfToken:session.csrfToken,expiresAt:session.expiresAt,idleExpiresAt:session.idleExpiresAt});});
-  app.post("/api/auth/logout",(request,response)=>{const session=security.session(sessionToken(request));if(!session){response.clearCookie(sessionCookieName,clearCookieOptions());response.status(204).end();return;}const token=request.header("x-csrf-token")||"";if(token!==session.csrfToken){response.status(403).json({error:"CSRF validation failed"});return;}security.audit(session.user.id,"auth.logout","session",session.id,response.locals.requestId||"");security.deleteSession(sessionToken(request));response.clearCookie(sessionCookieName,clearCookieOptions());response.status(204).end();});
+  app.post("/api/auth/login",loginRate,(request,response)=>{const parsed=credentialsSchema.omit({displayName:true}).safeParse(request.body);if(!parsed.success){response.status(401).json({error:"Invalid email or password"});return;}try{const user=security.authenticate(parsed.data.email,parsed.data.password);if(!user){response.status(401).json({error:"Invalid email or password"});return;}security.deleteSession(sessionToken(request));const created=security.createSession(user.id,cookieOptions().maxAge,sessionContext(request));response.cookie(sessionCookieName,created.token,cookieOptions());security.audit(user.id,"auth.login","session",created.session.id,response.locals.requestId||"",{},created.session.workspace.id);response.json({user,workspace:created.session.workspace,csrfToken:created.session.csrfToken,expiresAt:created.session.expiresAt});}catch{response.status(503).json({error:"Authentication service temporarily unavailable",requestId:response.locals.requestId});}});
+  app.get("/api/auth/session",(request,response)=>{try{const session=security.session(sessionToken(request));if(!session){response.status(401).json({error:"Authentication required"});return;}response.json({user:session.user,workspace:session.workspace,csrfToken:session.csrfToken,expiresAt:session.expiresAt,idleExpiresAt:session.idleExpiresAt});}catch{response.status(503).json({error:"Session service temporarily unavailable",requestId:response.locals.requestId});}});
+  app.post("/api/auth/logout",(request,response)=>{const session=security.session(sessionToken(request));if(!session){response.clearCookie(sessionCookieName,clearCookieOptions());response.status(204).end();return;}const token=request.header("x-csrf-token")||"";if(!equalSecret(token,session.csrfToken)){response.status(403).json({error:"CSRF validation failed"});return;}security.audit(session.user.id,"auth.logout","session",session.id,response.locals.requestId||"");security.deleteSession(sessionToken(request));response.clearCookie(sessionCookieName,clearCookieOptions());response.status(204).end();});
 
   if(authEnabled){app.use("/api",requireAuth(security));app.use("/api",requireCsrf);}else app.use("/api",async(_request,response,next)=>{let workspace={id:"00000000-0000-4000-8000-000000000001",name:"Test workspace",createdAt:"1970-01-01T00:00:00.000Z",updatedAt:"1970-01-01T00:00:00.000Z"};try{workspace=await conversations.ensureWorkspace("test-user","Test workspace");}catch{/* Let the endpoint return its sanitized database error. */}response.locals.auth={id:"test-session",user:{id:"test-user",email:"test@example.invalid",displayName:"Test User",status:"active",createdAt:"1970-01-01T00:00:00.000Z",updatedAt:"1970-01-01T00:00:00.000Z"},workspace:{...workspace,slug:"test-workspace",status:"active",role:"owner"},csrfToken:"test-csrf",createdAt:"1970-01-01T00:00:00.000Z",lastSeenAt:"1970-01-01T00:00:00.000Z",idleExpiresAt:"2999-01-01T00:00:00.000Z",expiresAt:"2999-01-01T00:00:00.000Z"};next();});
   const userId=(response:express.Response)=>response.locals.auth!.user.id;
@@ -439,6 +439,7 @@ export function createApp(dependencies: { conversations?: ConversationRepository
     response.setHeader("connection", "keep-alive");
     response.setHeader("x-accel-buffering", "no");
     response.flushHeaders();
+    response.write(": connected\n\n");
     const keepAlive = setInterval(() => { if (!response.destroyed) response.write(": keep-alive\n\n"); }, 15_000);
     let sequence=0;const send = (event: ChatStreamEventName, value: Record<string,unknown>={}) => { if (!response.destroyed && !response.writableEnded) response.write(encodeSse(event, {generationId,sequence:sequence++,...value})); };
     const startedAt = Date.now();
@@ -668,6 +669,7 @@ export function createApp(dependencies: { conversations?: ConversationRepository
 
   if(process.env.NODE_ENV==="production"){
     const publicDirectory=path.join(process.cwd(),"dist");
+    app.use("/api",(_request,response)=>{response.status(404).json({error:"API route not found",requestId:response.locals.requestId});});
     if(existsSync(path.join(publicDirectory,"index.html"))){app.use(express.static(publicDirectory,{index:false,maxAge:"1h"}));app.use((request,response,next)=>{if(request.method==="GET"&&!request.path.startsWith("/api/")){response.sendFile(path.join(publicDirectory,"index.html"));return;}next();});}
   }
 

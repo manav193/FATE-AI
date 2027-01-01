@@ -2,13 +2,14 @@ import { createHash } from "node:crypto";
 import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { sanitizeErrorDetail } from "./adapters";
+import { agentMaxContextChars, agentMaxTokens } from "./config";
 
 const forbiddenDirectories = new Set([".git", ".fate-agent", ".fate-ai", "node_modules", "dist", "build", "coverage", ".next", ".vite"]);
 const allowedExtensions = new Set([".ts", ".tsx", ".js", ".jsx", ".json", ".md", ".css", ".html", ".yml", ".yaml"]);
 const forbiddenFiles = new Set(["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"]);
 const MAX_FILES = 60;
 const MAX_FILE_BYTES = 100_000;
-const MAX_CONTEXT_CHARS = 110_000;
+const MAX_SINGLE_FILE_CONTEXT_CHARS = 12_000;
 
 function isConversationDatabasePath(candidate: string) {
   if (!process.env.FATE_DATABASE_PATH) return false;
@@ -105,21 +106,38 @@ export async function readSafeFile(root: string, relative: string): Promise<stri
   }
 }
 
-export async function repositorySnapshot(rootOverride?:string): Promise<{ root: string; rootName: string; files: string[]; context: string }> {
-  const root = rootOverride??workspaceRoot();
+function scoreFileForTask(relativePath: string, taskHint?: string): number {
+  if (!taskHint) return 0;
+  const lowerTask = taskHint.toLowerCase();
+  const lowerPath = relativePath.toLowerCase();
+  const baseName = path.basename(lowerPath);
+  let score = 0;
+  if (lowerTask.includes(lowerPath)) score += 100;
+  if (lowerTask.includes(baseName)) score += 60;
+  const stem = baseName.replace(/\.[^.]+$/, "");
+  if (stem.length >= 3 && lowerTask.includes(stem)) score += 30;
+  if (lowerPath === "package.json" || lowerPath === "readme.md") score += 5;
+  return score;
+}
+
+export async function repositorySnapshot(rootOverride?: string, taskHint?: string): Promise<{ root: string; rootName: string; files: string[]; context: string }> {
+  const root = rootOverride ?? workspaceRoot();
   const info = await stat(root);
   if (!info.isDirectory()) throw new Error("FATE_AGENT_WORKSPACE is not a directory");
   const canonicalRoot = await realpath(root);
   const files: string[] = [];
   await collectFiles(canonicalRoot, canonicalRoot, files);
-  let remaining = MAX_CONTEXT_CHARS;
+  const orderedFiles = taskHint
+    ? [...files].sort((left, right) => scoreFileForTask(right, taskHint) - scoreFileForTask(left, taskHint) || left.localeCompare(right))
+    : files;
+  let remaining = agentMaxContextChars();
   const sections: string[] = [];
   const included: string[] = [];
-  for (const relative of files) {
+  for (const relative of orderedFiles) {
     if (remaining <= 0) break;
     const value = await readSafeFile(canonicalRoot, relative);
     if (value === null) continue;
-    const safe = value.slice(0, Math.min(14_000, remaining));
+    const safe = value.slice(0, Math.min(MAX_SINGLE_FILE_CONTEXT_CHARS, remaining));
     sections.push(`\n--- FILE: ${relative} ---\n${safe}`);
     included.push(relative);
     remaining -= safe.length;
@@ -140,7 +158,7 @@ export function codingAgentPrompt(task: string, snapshot: Awaited<ReturnType<typ
       },
     ],
     temperature: 0.1,
-    maxTokens: 4096,
+    maxTokens: agentMaxTokens(),
     jsonMode: true,
   };
 }

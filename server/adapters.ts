@@ -1,5 +1,5 @@
 import type { ChatRequest, ProviderAccount, ProviderName, ProviderResult, RateLimitHeadersSnapshot } from "./types";
-import { defaultProviderBaseUrls } from "./config";
+import { chatMaxTokens, defaultProviderBaseUrls } from "./config";
 import { extractRateLimitHeaders } from "./limits-tracker";
 import { parseSseStream } from "./sse";
 
@@ -47,6 +47,7 @@ class ProviderHttpError extends Error {
     readonly modelUnavailable = false,
     readonly errorDetail?: string,
     readonly billingRequired = false,
+    readonly tokenLimitExceeded = false,
   ) {
     super(message);
   }
@@ -99,6 +100,13 @@ function isBillingOrNonFreeError(status: number, body: unknown, headers?: RateLi
   return /(?:insufficient.*(?:credit|balance|quota|funds)|billing|payment required|paid (?:plan|tier|only|model)|requires? (?:upgrade|credits|billing|paid)|free tier (?:not available|exhausted|disabled|exceeded)|limit:\s*0|quota.*(?:limit.*0|billing))/.test(text);
 }
 
+function isTokenLimitError(status: number, body: unknown): boolean {
+  if (status === 413) return true;
+  if (status !== 400 && status !== 422) return false;
+  const text = extractUpstreamErrorMessage(body).toLowerCase();
+  return /(?:context_length_exceeded|maximum context length|too many tokens|request too large|token limit|tokens per minute|\btpm\b|prompt is too long|exceeds? (?:the )?(?:model(?:'s)?|maximum) context|input tokens? exceed|max_tokens.*(?:exceed|too large|must be))/.test(text);
+}
+
 async function jsonResponse(response: Response): Promise<unknown> {
   const text = await response.text();
   try {
@@ -112,31 +120,52 @@ function assertOk(response: Response, body: unknown, capturedHeaders?: RateLimit
   if (response.ok) return;
   const errorDetail = extractUpstreamErrorMessage(body) || undefined;
   const billingRequired = isBillingOrNonFreeError(response.status, body, capturedHeaders);
-  const modelUnavailable = !billingRequired && isModelUnavailableError(response.status, body);
+  const tokenLimitExceeded = !billingRequired && isTokenLimitError(response.status, body);
+  const modelUnavailable = !billingRequired && !tokenLimitExceeded && isModelUnavailableError(response.status, body);
   const message = billingRequired ? "Provider model requires paid billing or credits"
-    : response.status === 401 || response.status === 403 ? "Provider credentials were rejected"
-      : response.status === 429 ? "Provider rate limit reached"
-        : modelUnavailable ? "Provider model is unavailable or deprecated"
-          : response.status >= 500 ? "Provider service is unavailable"
-            : `Provider request failed (HTTP ${response.status})`;
+    : tokenLimitExceeded ? "Request exceeded provider token or context limit"
+      : response.status === 401 || response.status === 403 ? "Provider credentials were rejected"
+        : response.status === 429 ? "Provider rate limit reached"
+          : modelUnavailable ? "Provider model is unavailable or deprecated"
+            : response.status >= 500 ? "Provider service is unavailable"
+              : `Provider request failed (HTTP ${response.status})`;
   throw new ProviderHttpError(
     message,
     response.status,
-    billingRequired || modelUnavailable || response.status === 408 || response.status === 409 || response.status === 429 || response.status >= 500,
+    billingRequired || tokenLimitExceeded || modelUnavailable || response.status === 408 || response.status === 409 || response.status === 429 || response.status >= 500,
     capturedHeaders,
     capturedHeaders?.retryAfterMs,
     modelUnavailable,
     errorDetail,
     billingRequired,
+    tokenLimitExceeded,
   );
 }
 
-function resolvedMaxTokens(account: ProviderAccount, request: ChatRequest): number | undefined {
-  if (typeof request.maxTokens === "number" && Number.isFinite(request.maxTokens) && request.maxTokens > 0) {
-    return Math.round(request.maxTokens);
+function resolvedMaxTokens(account: ProviderAccount, request: ChatRequest): number {
+  const explicit = typeof request.maxTokens === "number" && Number.isFinite(request.maxTokens) && request.maxTokens > 0
+    ? Math.min(16_384, Math.max(64, Math.round(request.maxTokens)))
+    : undefined;
+  if (account.provider === "cloudflare") {
+    return Math.min(4_096, explicit ?? Math.min(chatMaxTokens(), 2_048));
   }
-  if (account.provider === "cloudflare") return 2048;
-  return undefined;
+  return explicit ?? chatMaxTokens();
+}
+
+function extractOpenAiContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+          return (part as { text: string }).text;
+        }
+        return "";
+      })
+      .join("");
+  }
+  return "";
 }
 
 async function openAi(account: ProviderAccount, request: ChatRequest, signal: AbortSignal): Promise<Generated> {
@@ -150,14 +179,14 @@ async function openAi(account: ProviderAccount, request: ChatRequest, signal: Ab
       model: account.model,
       messages: request.messages,
       temperature: request.temperature ?? 0.7,
-      ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+      max_tokens: maxTokens,
       ...(useJsonFormat ? { response_format: { type: "json_object" } } : {}),
     }),
   });
   const capturedHeaders = extractRateLimitHeaders(response.headers);
   const body = await jsonResponse(response);
   assertOk(response, body, capturedHeaders);
-  const text = (body as { choices?: Array<{ message?: { content?: string } }> }).choices?.[0]?.message?.content;
+  const text = extractOpenAiContent((body as { choices?: Array<{ message?: { content?: unknown } }> }).choices?.[0]?.message?.content);
   if (!text) throw new Error("OpenAI response contained no text");
   const usage = (body as { usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown } }).usage;
   const finished=finishReason((body as {choices?:Array<{finish_reason?:unknown}>}).choices?.[0]?.finish_reason);
@@ -176,8 +205,8 @@ function geminiPayload(modelId: string, request: ChatRequest) {
     ? [{ ...rawContents[0], parts: [{ text: `${system}\n\n${rawContents[0].parts[0].text}` }] }, ...rawContents.slice(1)]
     : rawContents;
   const maxTokens = typeof request.maxTokens === "number" && Number.isFinite(request.maxTokens) && request.maxTokens > 0
-    ? Math.round(request.maxTokens)
-    : undefined;
+    ? Math.min(16_384, Math.max(64, Math.round(request.maxTokens)))
+    : chatMaxTokens();
   return {
     normalizedModel,
     body: {
@@ -185,7 +214,7 @@ function geminiPayload(modelId: string, request: ChatRequest) {
       ...(supportsSystemInstruction && system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
       generationConfig: {
         temperature: request.temperature ?? 0.7,
-        ...(maxTokens !== undefined ? { maxOutputTokens: maxTokens } : {}),
+        maxOutputTokens: maxTokens,
         ...(request.jsonMode && supportsSystemInstruction ? { responseMimeType: "application/json" } : {}),
       },
     },
@@ -223,7 +252,7 @@ async function anthropic(account: ProviderAccount, request: ChatRequest, signal:
       "x-api-key": account.apiKey,
       "anthropic-version": "2023-06-01",
     },
-    body: JSON.stringify({ model: account.model, max_tokens: request.maxTokens ?? 4096, system: system || undefined, messages, temperature: request.temperature ?? 0.7 }),
+    body: JSON.stringify({ model: account.model, max_tokens: resolvedMaxTokens(account, request), system: system || undefined, messages, temperature: request.temperature ?? 0.7 }),
   });
   const capturedHeaders = extractRateLimitHeaders(response.headers);
   const body = await jsonResponse(response);
@@ -262,7 +291,7 @@ function openAiText(value: Record<string, unknown>, complete = false): string {
   if (!first || typeof first !== "object") return "";
   const container = complete ? (first as { message?: unknown }).message : (first as { delta?: unknown }).delta;
   if (!container || typeof container !== "object") return "";
-  return typeof (container as { content?: unknown }).content === "string" ? (container as { content: string }).content : "";
+  return extractOpenAiContent((container as { content?: unknown }).content);
 }
 
 function geminiText(value: Record<string, unknown>): string {
@@ -278,6 +307,8 @@ async function assertStreamingOk(response: Response, capturedHeaders?: RateLimit
   assertOk(response, body, capturedHeaders);
 }
 
+const TERMINAL_OPENAI_FINISH_REASONS = new Set(["stop", "length", "end_turn", "tool_calls", "content_filter"]);
+
 async function streamOpenAi(account: ProviderAccount, request: ChatRequest, signal: AbortSignal, callbacks: ProviderStreamCallbacks): Promise<Generated> {
   const omitStreamOptions = account.provider === "groq" || account.provider === "mistral" || account.provider === "cloudflare";
   const maxTokens = resolvedMaxTokens(account, request);
@@ -290,7 +321,7 @@ async function streamOpenAi(account: ProviderAccount, request: ChatRequest, sign
       messages: request.messages,
       temperature: request.temperature ?? 0.7,
       stream: true,
-      ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+      max_tokens: maxTokens,
       ...(useJsonFormat ? { response_format: { type: "json_object" } } : {}),
       ...(omitStreamOptions ? {} : { stream_options: { include_usage: true } }),
     }),
@@ -317,7 +348,9 @@ async function streamOpenAi(account: ProviderAccount, request: ChatRequest, sign
     const token = openAiText(value); if (token) { text += token; callbacks.onToken(token); }
   }
   if (!text) throw new Error(`${account.provider} stream ended before returning text`);
-  if (!completed) throw new Error(`${account.provider} stream disconnected before completion`);
+  if (!completed && !(finished && TERMINAL_OPENAI_FINISH_REASONS.has(finished.toLowerCase()))) {
+    throw new Error(`${account.provider} stream disconnected before completion`);
+  }
   return {text,...(usage?{usage}:{}),...(finished?{finishReason:finished}:{}),...(capturedHeaders?{headers:capturedHeaders}:{})};
 }
 
@@ -354,7 +387,7 @@ async function streamAnthropic(account: ProviderAccount, request: ChatRequest, s
   const response = await fetch((account.baseUrl || "https://api.anthropic.com") + "/v1/messages", {
     method: "POST", signal,
     headers: { "content-type": "application/json", "x-api-key": account.apiKey, "anthropic-version": "2023-06-01" },
-    body: JSON.stringify({ model: account.model, max_tokens: request.maxTokens ?? 4096, system: system || undefined, messages, temperature: request.temperature ?? 0.7, stream: true }),
+    body: JSON.stringify({ model: account.model, max_tokens: resolvedMaxTokens(account, request), system: system || undefined, messages, temperature: request.temperature ?? 0.7, stream: true }),
   });
   const capturedHeaders = extractRateLimitHeaders(response.headers);
   await assertStreamingOk(response, capturedHeaders);
@@ -406,7 +439,7 @@ export async function executeProvider(account: ProviderAccount, request: ChatReq
   return { ...generated, provider: account.provider, accountId: account.id, model: account.model };
 }
 
-export function classifyProviderError(error: unknown): { retryable: boolean; status?: number; reason: string; errorDetail?: string; modelUnavailable?: boolean; billingRequired?: boolean; retryAfterMs?: number; headers?: RateLimitHeadersSnapshot } {
+export function classifyProviderError(error: unknown): { retryable: boolean; status?: number; reason: string; errorDetail?: string; modelUnavailable?: boolean; billingRequired?: boolean; tokenLimitExceeded?: boolean; retryAfterMs?: number; headers?: RateLimitHeadersSnapshot } {
   if (error instanceof ProviderHttpError) {
     return {
       retryable: error.retryable,
@@ -415,6 +448,7 @@ export function classifyProviderError(error: unknown): { retryable: boolean; sta
       ...(error.errorDetail ? { errorDetail: error.errorDetail } : {}),
       ...(error.modelUnavailable ? { modelUnavailable: true } : {}),
       ...(error.billingRequired ? { billingRequired: true } : {}),
+      ...(error.tokenLimitExceeded ? { tokenLimitExceeded: true } : {}),
       ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}),
       ...(error.headers ? { headers: error.headers } : {}),
     };
