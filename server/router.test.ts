@@ -681,3 +681,36 @@ test("compareChat deprioritizes huge slow models and retries a 404 slot once wit
     resetUnifiedModelCatalogCacheForTests();
   }
 });
+
+test("compareChat honors explicit accountIds in requested order without auto-filling unselected routes", async () => {
+  const originalFetch = globalThis.fetch;
+  resetUnifiedModelCatalogCacheForTests();
+
+  const pool: ProviderAccount[] = [
+    { id: "groq-a", keyId: "env:groq:k1", label: "groq-1", provider: "groq", apiKey: "gsk-compare", model: "llama-3.1-8b-instant", priority: 10, enabled: true },
+    { id: "groq-b", keyId: "env:groq:k1", label: "groq-1", provider: "groq", apiKey: "gsk-compare", model: "allam-2-7b", priority: 20, enabled: true },
+    { id: "nv-a", keyId: "env:nv:k1", label: "nv-1", provider: "nvidia", apiKey: "nvapi-ok", model: "nvidia/nemotron-3.5-bolt-e4b", priority: 30, enabled: true },
+    { id: "cf-a", keyId: "env:cf:k1", label: "cf-1", provider: "cloudflare", apiKey: "cf-ok", model: "@cf/qwen/qwen2.5-coder-32b-instruct", priority: 40, enabled: true },
+  ];
+
+  globalThis.fetch = async (_input, init) => {
+    const payload = JSON.parse(String(init?.body || "{}")) as { model?: string };
+    return new Response(JSON.stringify({ choices: [{ message: { content: `reply:${payload.model}` } }] }), { status: 200 });
+  };
+
+  try {
+    const results = await compareChat(
+      pool,
+      { messages: [{ role: "user", content: "compare chosen" }], accountIds: ["groq-b", "groq-a", "groq-b"] },
+      new LimitsTracker(),
+    );
+    assert.equal(results.length, 2);
+    assert.deepEqual(results.map((item) => item.accountId), ["groq-b", "groq-a"]);
+    assert.deepEqual(results.map((item) => item.model), ["allam-2-7b", "llama-3.1-8b-instant"]);
+    assert.equal(results.every((item) => item.ok), true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetUnifiedModelCatalogCacheForTests();
+  }
+});
+

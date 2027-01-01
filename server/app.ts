@@ -28,13 +28,19 @@ const messageSchema = z.object({
   content: z.string().trim().min(1).max(50_000),
 });
 
-const chatSchema = z.object({
+const baseChatSchema = z.object({
   messages: z.array(messageSchema).min(1).max(100),
   temperature: z.number().min(0).max(2).optional(),
   maxTokens: z.number().int().min(64).max(16_384).optional(),
   preferredAccountId: z.string().trim().min(1).max(200).optional(),
   escalateToGemini: z.boolean().optional(),
   conversationId:z.string().uuid().optional(),userMessageId:z.string().uuid().optional(),assistantMessageId:z.string().uuid().optional(),
+});
+
+const chatSchema = baseChatSchema.superRefine((value,context)=>{const ids=[value.conversationId,value.userMessageId,value.assistantMessageId];if(ids.some(Boolean)&&!ids.every(Boolean))context.addIssue({code:"custom",message:"Conversation and message IDs must be provided together"});});
+
+const compareSchema = baseChatSchema.extend({
+  accountIds: z.array(z.string().trim().min(1).max(200)).min(1).max(3).optional(),
 }).superRefine((value,context)=>{const ids=[value.conversationId,value.userMessageId,value.assistantMessageId];if(ids.some(Boolean)&&!ids.every(Boolean))context.addIssue({code:"custom",message:"Conversation and message IDs must be provided together"});});
 
 const agentSchema = z.object({
@@ -492,21 +498,52 @@ export function createApp(dependencies: { conversations?: ConversationRepository
   });
 
   app.post("/api/compare", async (request, response) => {
-    const parsed = chatSchema.safeParse(request.body);
+    const parsed = compareSchema.safeParse(request.body);
     if (!parsed.success) {
       response.status(400).json({ error: "Invalid comparison request", details: parsed.error.flatten() });
       return;
     }
     const tracker = activeLimitsTracker(response);
+    const configured = userProviderAccounts(response);
+    const requestedAccountIds = parsed.data.accountIds
+      ? [...new Set(parsed.data.accountIds)]
+      : undefined;
     let accounts;
-    try { accounts = await routingAccounts("chat", parsed.data.preferredAccountId, userProviderAccounts(response), tracker, { escalateToGemini: parsed.data.escalateToGemini }); }
-    catch (error) { response.status(400).json({ error: error instanceof Error ? error.message : "Invalid model route" }); return; }
+    try {
+      if (requestedAccountIds?.length) {
+        const baseAccounts = await routingAccounts("chat", undefined, configured, tracker, { escalateToGemini: parsed.data.escalateToGemini });
+        const byId = new Map(baseAccounts.map((account) => [account.id, account]));
+        for (const accountId of requestedAccountIds) {
+          if (byId.has(accountId)) continue;
+          const resolved = await routingAccounts("chat", accountId, configured, tracker, { escalateToGemini: parsed.data.escalateToGemini });
+          for (const candidate of resolved) {
+            if (!byId.has(candidate.id)) byId.set(candidate.id, candidate);
+          }
+        }
+        accounts = [...byId.values()];
+      } else {
+        accounts = await routingAccounts("chat", parsed.data.preferredAccountId, configured, tracker, { escalateToGemini: parsed.data.escalateToGemini });
+      }
+    } catch (error) {
+      response.status(400).json({ error: error instanceof Error ? error.message : "Invalid model route" });
+      return;
+    }
     if (!accounts.length) {
       response.status(503).json({ error: "No provider accounts are configured", results: [] });
       return;
     }
+    if (requestedAccountIds?.length && !requestedAccountIds.some((id) => accounts.some((account) => account.id === id))) {
+      response.status(400).json({ error: "None of the selected comparison models are available", results: [] });
+      return;
+    }
     const startedAt = Date.now();
-    const results = await compareChat(accounts, parsed.data, tracker, workspaceId(response), { requestId: response.locals.requestId });
+    const results = await compareChat(
+      accounts,
+      requestedAccountIds?.length ? { ...parsed.data, accountIds: requestedAccountIds } : parsed.data,
+      tracker,
+      workspaceId(response),
+      { requestId: response.locals.requestId },
+    );
     const successCount = results.filter((item) => item.ok).length;
     recordRequest(successCount > 0, Date.now() - startedAt, results.length - successCount);
     if (authEnabled) for (const result of results) security.recordUsage({ userId: userId(response),workspaceId:workspaceId(response), requestId: response.locals.requestId || randomUUID(), kind: "compare", provider: result.provider, model: result.model, accountId: result.accountId, status: result.ok ? "success" : "failure", errorCategory: result.ok ? undefined : "provider_error", latencyMs: result.latencyMs, failoverAttempts: 0, ...(result.ok ? result.usage : {}), ...(result.ok ? await verifiedUsageCost(result) : {}) });

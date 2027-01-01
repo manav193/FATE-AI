@@ -552,24 +552,39 @@ export async function compareChat(
     ...poolToRank.filter((account) => isUltraLargeSlowModel(account.model)),
   ];
 
-  // Pick up to 3 distinct provider slots first (deprioritizing huge slow models), then fill remaining slots
+  // Pick explicitly requested accounts (up to 3) when provided; otherwise auto-pick up to 3 distinct provider slots
   const selected: ProviderAccount[] = [];
   const usedProviders = new Set<ProviderName>();
   const claimedModels = new Set<string>();
   const modelKey = (account: ProviderAccount) => `${account.provider}:${account.model}`;
 
-  for (const account of fastFirst) {
-    if (selected.length >= 3) break;
-    if (usedProviders.has(account.provider) || claimedModels.has(modelKey(account))) continue;
-    selected.push(account);
-    usedProviders.add(account.provider);
-    claimedModels.add(modelKey(account));
-  }
-  for (const account of fastFirst) {
-    if (selected.length >= 3) break;
-    if (claimedModels.has(modelKey(account))) continue;
-    selected.push(account);
-    claimedModels.add(modelKey(account));
+  const requestedIds = request.accountIds?.map((id) => id.trim()).filter(Boolean) ?? [];
+  if (requestedIds.length > 0) {
+    const seenRequested = new Set<string>();
+    for (const id of requestedIds) {
+      if (selected.length >= 3 || seenRequested.has(id)) continue;
+      seenRequested.add(id);
+      const match = fastFirst.find((account) => account.id === id)
+        ?? orderedAccounts.find((account) => account.id === id);
+      if (!match || claimedModels.has(modelKey(match))) continue;
+      selected.push(match);
+      usedProviders.add(match.provider);
+      claimedModels.add(modelKey(match));
+    }
+  } else {
+    for (const account of fastFirst) {
+      if (selected.length >= 3) break;
+      if (usedProviders.has(account.provider) || claimedModels.has(modelKey(account))) continue;
+      selected.push(account);
+      usedProviders.add(account.provider);
+      claimedModels.add(modelKey(account));
+    }
+    for (const account of fastFirst) {
+      if (selected.length >= 3) break;
+      if (claimedModels.has(modelKey(account))) continue;
+      selected.push(account);
+      claimedModels.add(modelKey(account));
+    }
   }
 
   const claimReplacement = (failedProvider: ProviderName): ProviderAccount | null => {

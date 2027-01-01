@@ -236,6 +236,18 @@ button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px
 .comparison-prompt { max-width: 900px; margin: 0 auto 24px; padding: 14px; display: flex; align-items: center; gap: 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); color: var(--muted); }
 .comparison-prompt span { flex: 1; font-size: 11px; color: var(--text); }
 .comparison-prompt button { width: 32px; height: 32px; border: 0; border-radius: 9px; display: grid; place-items: center; background: var(--violet-2); }
+.compare-picker { max-width: 900px; margin: -12px auto 22px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); display: grid; gap: 10px; }
+.compare-picker-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 9px; color: var(--muted); }
+.compare-picker-header b { color: var(--text); font-weight: 600; }
+.compare-picker-reset { border: 0; background: transparent; color: var(--cyan); font-size: 9px; cursor: pointer; padding: 0; }
+.compare-picker-reset:disabled { opacity: .5; cursor: not-allowed; }
+.compare-picker-list { display: flex; flex-wrap: wrap; gap: 7px; max-height: 112px; overflow-y: auto; }
+.compare-model-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 9px; cursor: pointer; max-width: 100%; }
+.compare-model-chip span { font-size: 8px; letter-spacing: .04em; opacity: .85; }
+.compare-model-chip strong { color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.compare-model-chip.active { border-color: rgba(74,220,232,.4); background: rgba(74,220,232,.08); color: var(--cyan); }
+.compare-model-chip.active strong { color: var(--cyan); }
+.compare-chip-dot { width: 6px; height: 6px; border-radius: 999px; flex: 0 0 auto; }
 .comparison-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
 .comparison-card { min-height: 330px; padding: 18px; border: 1px solid var(--border); border-radius: 16px; display: flex; flex-direction: column; background: var(--panel); }
 .comparison-card header { display: flex; align-items: center; gap: 10px; }

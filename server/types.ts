@@ -52,6 +52,7 @@ export interface ChatRequest {
   maxTokens?: number;
   jsonMode?: boolean;
   preferredAccountId?: string;
+  accountIds?: string[];
   escalateToGemini?: boolean;
 }
 

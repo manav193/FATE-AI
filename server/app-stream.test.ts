@@ -82,3 +82,87 @@ test("client disconnect aborts and cleans up the provider body", async () => {
     assert.equal(providerCancelled, true);
   });
 });
+
+test("POST /api/compare honors explicit accountIds and validates selection bounds", async () => {
+  const previousJson = process.env.FATE_PROVIDER_ACCOUNTS_JSON;
+  const previousGroq = process.env.GROQ_API_KEY;
+  const previousGroqModel = process.env.GROQ_MODEL;
+  const originalFetch = globalThis.fetch;
+
+  delete process.env.GROQ_API_KEY;
+  delete process.env.GROQ_MODEL;
+  process.env.FATE_PROVIDER_ACCOUNTS_JSON = JSON.stringify([
+    { id: "groq-fast", provider: "groq", apiKey: "gsk-test-1", model: "llama-3.1-8b-instant", priority: 10, enabled: true },
+    { id: "groq-alt", provider: "groq", apiKey: "gsk-test-1", model: "allam-2-7b", priority: 20, enabled: true },
+    { id: "nv-fast", provider: "nvidia", apiKey: "nvapi-test-1", model: "nvidia/nemotron-3.5-bolt-e4b", priority: 30, enabled: true },
+  ]);
+
+  globalThis.fetch = async (_input, init) => {
+    const payload = JSON.parse(String(init?.body || "{}")) as { model?: string };
+    return new Response(JSON.stringify({ choices: [{ message: { content: `compare:${payload.model}` } }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const server = createApp({ auth: false }).listen(0);
+  await new Promise<void>((resolve) => server.once("listening", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Test server did not bind to a TCP port");
+
+  const postCompare = (payload: Record<string, unknown>) =>
+    new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
+      const body = JSON.stringify(payload);
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: address.port,
+          path: "/api/compare",
+          method: "POST",
+          headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+        },
+        (res) => {
+          let raw = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => { raw += chunk; });
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(raw) as Record<string, unknown> }));
+        },
+      );
+      req.on("error", reject);
+      req.end(body);
+    });
+
+  try {
+    const picked = await postCompare({
+      messages: [{ role: "user", content: "Compare two routes" }],
+      accountIds: ["nv-fast", "groq-alt"],
+    });
+    assert.equal(picked.status, 200);
+    const results = picked.body.results as Array<{ ok: boolean; accountId: string; model: string; text?: string }>;
+    assert.equal(results.length, 2);
+    assert.deepEqual(results.map((item) => item.accountId), ["nv-fast", "groq-alt"]);
+    assert.deepEqual(results.map((item) => item.text), ["compare:nvidia/nemotron-3.5-bolt-e4b", "compare:allam-2-7b"]);
+
+    const tooMany = await postCompare({
+      messages: [{ role: "user", content: "Too many routes" }],
+      accountIds: ["groq-fast", "groq-alt", "nv-fast", "extra-4"],
+    });
+    assert.equal(tooMany.status, 400);
+
+    const unknown = await postCompare({
+      messages: [{ role: "user", content: "Unknown route" }],
+      accountIds: ["does-not-exist"],
+    });
+    assert.equal(unknown.status, 400);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    globalThis.fetch = originalFetch;
+    if (previousJson === undefined) delete process.env.FATE_PROVIDER_ACCOUNTS_JSON;
+    else process.env.FATE_PROVIDER_ACCOUNTS_JSON = previousJson;
+    if (previousGroq === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = previousGroq;
+    if (previousGroqModel === undefined) delete process.env.GROQ_MODEL;
+    else process.env.GROQ_MODEL = previousGroqModel;
+  }
+});
+
