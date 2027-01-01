@@ -77,6 +77,7 @@ interface KeyState {
   tpmLimit?: number;
   minuteKey: string;
   rpmUsed: number;
+  tokensUsedThisMinute: number;
   dayKey: string;
   rpdUsed: number;
   promptTokensToday: number;
@@ -298,6 +299,7 @@ export class LimitsTracker {
           tpmLimit: row.tpmLimit ?? undefined,
           minuteKey,
           rpmUsed: row.rpmUsed,
+          tokensUsedThisMinute: row.tokensUsedThisMinute ?? 0,
           dayKey,
           rpdUsed: row.rpdUsed,
           promptTokensToday: row.promptTokensToday,
@@ -316,6 +318,7 @@ export class LimitsTracker {
         });
       } else {
         existing.rpmUsed = Math.max(existing.minuteKey === minuteKey ? existing.rpmUsed : 0, row.rpmUsed);
+        existing.tokensUsedThisMinute = Math.max(existing.minuteKey === minuteKey ? existing.tokensUsedThisMinute : 0, row.tokensUsedThisMinute ?? 0);
         existing.minuteKey = minuteKey;
         existing.rpdUsed = Math.max(existing.dayKey === dayKey ? existing.rpdUsed : 0, row.rpdUsed);
         existing.dayKey = dayKey;
@@ -347,6 +350,7 @@ export class LimitsTracker {
         tpmLimit: account.tpmLimit,
         minuteKey,
         rpmUsed: 0,
+        tokensUsedThisMinute: 0,
         dayKey,
         rpdUsed: 0,
         promptTokensToday: 0,
@@ -368,6 +372,7 @@ export class LimitsTracker {
       if (state.minuteKey !== minuteKey) {
         state.minuteKey = minuteKey;
         state.rpmUsed = 0;
+        state.tokensUsedThisMinute = 0;
       }
       if (state.dayKey !== dayKey) {
         state.dayKey = dayKey;
@@ -402,6 +407,8 @@ export class LimitsTracker {
       state.cooldownUntilMs = null;
       state.cooldownReason = null;
       state.consecutiveFailures = 0;
+      if (state.headers?.remainingRequests === 0) delete state.headers.remainingRequests;
+      if (state.headers?.remainingTokens === 0) delete state.headers.remainingTokens;
     }
     this.store?.clearKeyCooldown(keyId);
   }
@@ -432,14 +439,24 @@ export class LimitsTracker {
 
     const usageFor = (account: ProviderAccount) => {
       const state = this.ensureState(account, now);
-      return { rpm: state.rpmUsed, rpd: state.rpdUsed, lastUsedAtMs: state.lastUsedAtMs };
+      const reqResetValid = !state.headers?.resetRequestsAt || Date.parse(state.headers.resetRequestsAt) > now;
+      const tokResetValid = !state.headers?.resetTokensAt || Date.parse(state.headers.resetTokensAt) > now;
+      const quotaExhausted = account.provider !== "ollama" && Boolean(
+        (state.rpmLimit && state.rpmUsed >= state.rpmLimit)
+        || (state.rpdLimit && state.rpdUsed >= state.rpdLimit)
+        || (state.tpmLimit && state.tokensUsedThisMinute >= state.tpmLimit)
+        || (reqResetValid && state.headers?.remainingRequests === 0)
+        || (tokResetValid && state.headers?.remainingTokens === 0),
+      );
+      return { quotaExhausted, rpm: state.rpmUsed, rpd: state.rpdUsed, lastUsedAtMs: state.lastUsedAtMs };
     };
 
     const compareWithinProvider = (left: ProviderAccount, right: ProviderAccount) => {
       const a = usageFor(left);
       const b = usageFor(right);
       return (
-        a.rpm - b.rpm
+        Number(a.quotaExhausted) - Number(b.quotaExhausted)
+        || a.rpm - b.rpm
         || a.rpd - b.rpd
         || left.priority - right.priority
         || a.lastUsedAtMs - b.lastUsedAtMs
@@ -485,6 +502,7 @@ export class LimitsTracker {
     const prompt = result.usage?.inputTokens ?? 0;
     const completion = result.usage?.outputTokens ?? 0;
     const total = result.usage?.totalTokens ?? prompt + completion;
+    state.tokensUsedThisMinute += total;
     state.promptTokensToday += prompt;
     state.completionTokensToday += completion;
     state.totalTokensToday += total;
@@ -516,20 +534,33 @@ export class LimitsTracker {
     });
   }
 
+  private isModelOrPromptScopedFailure(attempt: FailedAttempt): boolean {
+    if (attempt.modelUnavailable || attempt.tokenLimitExceeded) return true;
+    if ((attempt.status === 400 || attempt.status === 413 || attempt.status === 422) && !attempt.billingRequired) return true;
+    // Model-level billing/paid gates are already permanently evicted per model via markModelNonFree;
+    // avoid blacklisting the entire API key for other free models on the same key.
+    if (attempt.billingRequired && attempt.status !== 401 && attempt.status !== 403) return true;
+    return false;
+  }
+
   recordFailure(account: ProviderAccount, attempt: FailedAttempt, workspaceId?: string, now = Date.now()): number {
     const state = this.ensureState(account, now);
     const nowIso = new Date(now).toISOString();
     state.rpmUsed += 1;
     state.rpdUsed += 1;
-    state.consecutiveFailures += 1;
     state.lastUsedAtMs = now;
     state.lastUsedAt = nowIso;
-    state.lastError = attempt.reason;
-    state.lastErrorStatus = attempt.status ?? null;
-    state.lastErrorAt = nowIso;
     if (attempt.headers) state.headers = attempt.headers;
 
-    const cooldownMs = this.computeCooldownMs(attempt, state.consecutiveFailures, now);
+    const modelScoped = this.isModelOrPromptScopedFailure(attempt);
+    if (!modelScoped) {
+      state.consecutiveFailures += 1;
+      state.lastError = attempt.reason;
+      state.lastErrorStatus = attempt.status ?? null;
+      state.lastErrorAt = nowIso;
+    }
+
+    const cooldownMs = modelScoped ? 0 : this.computeCooldownMs(attempt, state.consecutiveFailures, now);
     if (cooldownMs > 0) {
       state.cooldownUntilMs = now + cooldownMs;
       state.cooldownReason = attempt.reason;

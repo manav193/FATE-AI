@@ -9,7 +9,7 @@ import { commandActuallyPassed, taskAfterSubmission, terminalCommandStates } fro
 import { filterCatalogModels, modelsForPreset, uniqueCatalogProviders, type ModelCapability, type ModelPreset } from "./model-catalog";
 import { consumeChatSse, finalStreamText } from "./chat-stream";
 import { archiveConversation,conversationTitle, createConversation as createStoredConversation, deleteAllConversations, deleteConversation as deleteStoredConversation,exportConversation,exportWorkspace, importLegacyConversations, listConversations, loadConversation, normalizeLegacyConversations, persistenceFailure, renameConversation as renameStoredConversation, saveConversation, searchConversations, type StoredConversation, type StoredMessage, type StoredRoute } from "./conversations-api";
-import { apiFetch, authenticate,changePassword,createWorkspace, currentSession,deleteAccount,listSessions,listWorkspaces, logout,logoutAll,revokeSession,switchWorkspace,type ActiveSession,type AuthWorkspace,type SessionState } from "./auth-api";
+import { apiFetch, authenticate,changePassword,createWorkspace, currentSession,deleteAccount,listSessions,listWorkspaces, logout,logoutAll,parseApiJson,revokeSession,switchWorkspace,type ActiveSession,type AuthWorkspace,type SessionState } from "./auth-api";
 
 interface RuntimeProvider { id: string; keyId?: string; maskedKey?: string; label?: string; provider: string; model: string; priority: number; enabled: boolean; local?: boolean; capabilities?: ModelCapability[]; contextLength?: number; pricingLabel?: string; free?: boolean; available?: boolean }
 interface CatalogModel { id: string; modelId?: string; routeId?: string; name: string; description: string; provider: string; vendor?: string; capabilities: ModelCapability[]; contextLength: number; inputModalities: string[]; outputModalities: string[]; supportedParameters: string[]; pricingLabel: string; free: boolean; freeStatus?: string; local?: boolean; loaded?: boolean; available: boolean; configuredKeyCount?: number; expirationDate?: string | null; source: string }
@@ -133,7 +133,7 @@ function Topbar({ title, providers, preferredAccountId, escalateToGemini, onRout
     try {
       const query = escalateToGemini ? "?escalateToGemini=true" : "";
       const response = await apiFetch((refresh ? "/api/models/refresh" : "/api/models") + query, { method: refresh ? "POST" : "GET" });
-      const body = await response.json() as UnifiedModelCatalog;
+      const body = await parseApiJson<UnifiedModelCatalog>(response, "Model discovery failed");
       if (!response.ok && !body.models?.length) throw new Error(body.error || "Model discovery failed");
       setCatalog(body); if (body.error) setCatalogError(body.error);
     } catch (reason) { setCatalogError(reason instanceof Error ? reason.message : "Model discovery failed"); }
@@ -474,7 +474,7 @@ function CompareModels({ providers, initialPrompt, escalateToGemini, onUse }: { 
   const [results, setResults] = useState<ComparisonResult[]>([]);
   const [loading, setLoading] = useState(false);
   const inFlight = useRef(false);
-  async function run(event?: FormEvent) { event?.preventDefault(); if (!prompt.trim() || loading || inFlight.current || !providers.length) return; inFlight.current = true; setLoading(true); setResults([]); try { const response = await apiFetch("/api/compare", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ messages: [{ role: "user", content: prompt.trim() }], escalateToGemini }) }); const body = await response.json() as { results?: ComparisonResult[]; error?: string }; if (!body.results) throw new Error(body.error || "Comparison failed"); setResults(body.results); } catch (error) { setResults([{ ok: false, provider: "router", accountId: "router", model: "—", latencyMs: 0, reason: error instanceof Error ? error.message : "Comparison failed" }]); } finally { inFlight.current = false; setLoading(false); } }
+  async function run(event?: FormEvent) { event?.preventDefault(); if (!prompt.trim() || loading || inFlight.current || !providers.length) return; inFlight.current = true; setLoading(true); setResults([]); try { const response = await apiFetch("/api/compare", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ messages: [{ role: "user", content: prompt.trim() }], escalateToGemini }) }); const body = await parseApiJson<{ results?: ComparisonResult[] }>(response, "Comparison failed"); if (!body.results) throw new Error(body.error || "Comparison failed"); setResults(body.results); } catch (error) { setResults([{ ok: false, provider: "router", accountId: "router", model: "—", latencyMs: 0, reason: error instanceof Error ? error.message : "Comparison failed" }]); } finally { inFlight.current = false; setLoading(false); } }
   return <div className="page-scroll"><div className="page-title"><div><span className="eyebrow">SIDE-BY-SIDE</span><h2>Compare models</h2><p>One prompt, up to three configured accounts, real parallel responses.</p></div></div><form className="comparison-prompt" onSubmit={run}><Command size={18} /><input value={prompt} onChange={(event) => setPrompt(event.target.value)} aria-label="Comparison prompt" /><button disabled={loading || !providers.length}>{loading ? <Activity className="spin" size={17} /> : <ArrowUp size={17} />}</button></form>{!results.length && <div className="compare-empty"><SplitSquareVertical size={28} /><h3>{providers.length > 1 ? "Ready to compare" : providers.length === 1 ? "One route is connected" : "No routes connected"}</h3><p>{providers.length > 1 ? "Send the prompt to compare tone, accuracy, and speed." : "Add more provider accounts for a useful side-by-side comparison."}</p></div>}<div className="comparison-grid">{results.map((result) => <article className={"comparison-card " + (!result.ok ? "failed" : "")} key={result.accountId}><header><ProviderMark provider={result.provider} /><div><strong>{result.model}</strong><span>{result.provider.toUpperCase()} · {result.accountId}</span></div><i className={result.ok ? "status-dot healthy" : "status-dot offline"} /></header><p>{result.ok ? result.text : result.reason}</p><footer><span>{result.latencyMs} ms</span>{result.ok && result.text && <button onClick={() => onUse(result.text!)}>Continue in chat</button>}</footer></article>)}</div></div>;
 }
 
@@ -537,7 +537,7 @@ function CodingAgentCore({ providers }: { providers: RuntimeProvider[] }) {
     log("Started safe workspace inspection; writes and commands remain blocked.");
     try {
       const response = await apiFetch("/api/agent/run", { method: "POST", signal: controller.signal, headers: { "content-type": "application/json" }, body: JSON.stringify({ task: submittedTask, preferredAccountId: preferredAccountId || undefined }) });
-      const body = await response.json() as AgentResult & { error?: string };
+      const body = await parseApiJson<AgentResult>(response, "Coding agent returned no structured proposal");
       if (!response.ok || !body.proposal) throw new Error(body.error || "Coding agent returned no structured proposal");
       setResult(body);
       if (body.repository) setWorkspaceName(body.repository);
@@ -556,7 +556,7 @@ function CodingAgentCore({ providers }: { providers: RuntimeProvider[] }) {
     setAction(kind); setError("");
     try {
       const response = await apiFetch(`/api/agent/proposals/${proposal.id}/${kind}`, { method: "POST" });
-      const body = await response.json() as { proposal?: AgentProposal; rollbackId?: string; backupDirectory?: string; git?: GitStatus; error?: string };
+      const body = await parseApiJson<{ proposal?: AgentProposal; rollbackId?: string; backupDirectory?: string; git?: GitStatus }>(response, `Could not ${kind} proposal`);
       if (!response.ok || !body.proposal) throw new Error(body.error || `Could not ${kind} proposal`);
       setResult((current) => current ? { ...current, proposal: body.proposal!, ...(body.git ? { git: body.git } : {}) } : current);
       if (body.git) setWorkspaceGit(body.git);
@@ -571,7 +571,7 @@ function CodingAgentCore({ providers }: { providers: RuntimeProvider[] }) {
     setAction("rollback"); setError("");
     try {
       const response = await apiFetch(`/api/agent/rollbacks/${rollbackId}`, { method: "POST" });
-      const body = await response.json() as { rolledBack?: boolean; git?: GitStatus; error?: string };
+      const body = await parseApiJson<{ rolledBack?: boolean; git?: GitStatus }>(response, "Rollback failed");
       if (!response.ok || !body.rolledBack) throw new Error(body.error || "Rollback failed");
       setRollbackId("");
       if (body.git) {
@@ -590,24 +590,28 @@ function CodingAgentCore({ providers }: { providers: RuntimeProvider[] }) {
     setError("");
     try {
       const response = await apiFetch("/api/agent/commands", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ command: value }) });
-      const body = await response.json() as { command?: AgentCommand; error?: string };
+      const body = await parseApiJson<{ command?: AgentCommand }>(response, "Command request failed");
       if (!response.ok || !body.command) throw new Error(body.error || "Command request failed");
       setCommand(body.command); log(`${value} is awaiting separate execution approval.`);
     } catch (reason) { const message = reason instanceof Error ? reason.message : "Command request failed"; setError(message); log(message); }
   }
   async function executeApprovedCommand() {
     if (!command || command.state !== "pending_approval") return;
-    const response = await apiFetch(`/api/agent/commands/${command.id}/execute`, { method: "POST" });
-    const body = await response.json() as { command?: AgentCommand; error?: string };
-    if (!response.ok || !body.command) { setError(body.error || "Command could not start"); return; }
-    setCommand(body.command); log(`Started approved command: ${body.command.command}.`);
+    try {
+      const response = await apiFetch(`/api/agent/commands/${command.id}/execute`, { method: "POST" });
+      const body = await parseApiJson<{ command?: AgentCommand }>(response, "Command could not start");
+      if (!response.ok || !body.command) { setError(body.error || "Command could not start"); return; }
+      setCommand(body.command); log(`Started approved command: ${body.command.command}.`);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Command could not start"); }
   }
   async function cancelApprovedCommand() {
     if (!command || !["pending_approval", "running"].includes(command.state)) return;
-    const response = await apiFetch(`/api/agent/commands/${command.id}/cancel`, { method: "POST" });
-    const body = await response.json() as { command?: AgentCommand; error?: string };
-    if (!response.ok || !body.command) { setError(body.error || "Command could not be cancelled"); return; }
-    setCommand(body.command); log(`${body.command.command} cancelled.`);
+    try {
+      const response = await apiFetch(`/api/agent/commands/${command.id}/cancel`, { method: "POST" });
+      const body = await parseApiJson<{ command?: AgentCommand }>(response, "Command could not be cancelled");
+      if (!response.ok || !body.command) { setError(body.error || "Command could not be cancelled"); return; }
+      setCommand(body.command); log(`${body.command.command} cancelled.`);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Command could not be cancelled"); }
   }
 
   let editor: React.ReactNode;
@@ -815,7 +819,7 @@ function AuthScreen({onAuthenticated,expired=false}:{onAuthenticated:(session:Se
   const [mode,setMode]=useState<"login"|"register">("login");
   const [email,setEmail]=useState("");const [password,setPassword]=useState("");const [displayName,setDisplayName]=useState("");const [busy,setBusy]=useState(false);const [error,setError]=useState("");
   async function submit(event:FormEvent){event.preventDefault();if(busy)return;setBusy(true);setError("");try{const session=await authenticate(mode,{email,password,...(mode==="register"?{displayName}:{})});onAuthenticated(session);setPassword("");}catch(reason){setError(reason instanceof Error?reason.message:"Authentication failed");}finally{setBusy(false);}}
-  return <main className="auth-page"><section className="auth-card" aria-labelledby="auth-title">{expired&&<p className="inline-error" role="status">Your session expired or was revoked. Sign in again to continue.</p>}<div className="brand" style={{display:"flex",alignItems:"center",gap:"12px"}}><span className="brand-mark"><Sparkles size={18}/></span><div style={{display:"flex",flexDirection:"column",gap:"2px"}}><strong>FATE AI</strong><span>Secure workspace</span></div></div><h1 id="auth-title">{mode==="login"?"Sign in":"Create your account"}</h1><p>Your opaque session is stored only in a Secure, HTTP-only cookie and is never available to browser scripts.</p><form onSubmit={submit}>{mode==="register"&&<label>Display name<input autoComplete="name" required maxLength={80} value={displayName} onChange={(event)=>setDisplayName(event.target.value)}/></label>}<label>Email<input type="email" autoComplete="email" required maxLength={254} value={email} onChange={(event)=>setEmail(event.target.value)}/></label><label>Password<input type="password" autoComplete={mode==="login"?"current-password":"new-password"} required minLength={12} maxLength={128} value={password} onChange={(event)=>setPassword(event.target.value)}/></label>{error&&<p className="inline-error" role="alert">{error}</p>}<button className="primary-button" disabled={busy}>{busy?<Activity className="spin" size={16}/>:<ShieldCheck size={16}/>}{busy?"Please wait":mode==="login"?"Sign in":"Register"}</button></form><button className="auth-switch" onClick={()=>{setMode(mode==="login"?"register":"login");setError("");}}>{mode==="login"?"Need an account? Register":"Already registered? Sign in"}</button></section></main>;
+  return <main className="auth-page"><section className="auth-card" aria-labelledby="auth-title">{expired&&<p className="inline-error" role="status">Your session expired or was revoked. Sign in again to continue.</p>}<div className="brand" style={{display:"flex",alignItems:"center",gap:"12px"}}><span className="brand-mark"><Sparkles size={18}/></span><div style={{display:"flex",flexDirection:"column",gap:"2px"}}><strong>FATE AI</strong><span>Secure workspace</span></div></div><h1 id="auth-title">{mode==="login"?"Sign in":"Create your account"}</h1><p>Your opaque session is stored only in a Secure, HTTP-only cookie and is never available to browser scripts.</p><form onSubmit={submit}>{mode==="register"&&<label>Display name<input autoComplete="name" required maxLength={80} value={displayName} onChange={(event)=>setDisplayName(event.target.value)}/></label>}<label>Email<input type="email" autoComplete="email" required maxLength={254} value={email} onChange={(event)=>setEmail(event.target.value)}/></label><label>Password<input type="password" autoComplete={mode==="login"?"current-password":"new-password"} required minLength={12} maxLength={128} value={password} onChange={(event)=>setPassword(event.target.value)}/></label>{error&&<p className="inline-error" role="alert">{error}</p>}<button className="primary-button" disabled={busy}>{busy?<Activity className="spin" size={16}/>:<ShieldCheck size={16}/>}{busy?"Connecting…":mode==="login"?"Sign in":"Register"}</button></form><button className="auth-switch" onClick={()=>{setMode(mode==="login"?"register":"login");setError("");}}>{mode==="login"?"Need an account? Register":"Already registered? Sign in"}</button></section></main>;
 }
 
 function LocalWorkspaceClaim({onClaimed}:{onClaimed:(workspace:AuthWorkspace)=>void}){const [claim,setClaim]=useState<{workspaceId:string;name:string;conversations:number;messages:number}|null>(null),[busy,setBusy]=useState(false),[dismissed,setDismissed]=useState(false);useEffect(()=>{apiFetch("/api/workspaces/local-claim").then((response)=>response.json()).then((body:{claim?:typeof claim})=>setClaim(body.claim??null)).catch(()=>undefined);},[]);if(!claim||dismissed)return null;async function accept(){if(!claim||!window.confirm(`Claim “${claim.name}” with ${claim.conversations} conversation(s) and ${claim.messages} message(s)? No data will be deleted.`))return;setBusy(true);try{const response=await apiFetch("/api/workspaces/local-claim",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({workspaceId:claim.workspaceId,confirmation:"CLAIM LOCAL WORKSPACE"})}),body=await response.json() as {workspace?:AuthWorkspace;error?:string};if(!response.ok||!body.workspace)throw new Error(body.error||"Claim failed");const workspace=await switchWorkspace(body.workspace.id);onClaimed(workspace);setClaim(null);}catch(reason){window.alert(reason instanceof Error?reason.message:"Claim failed; existing data was left unchanged.");}finally{setBusy(false);}}return <div className="claim-banner" role="status"><div><strong>Existing local workspace found</strong><span>{claim.conversations} conversation(s) · {claim.messages} message(s). It has not been attached to any account.</span></div><button className="primary-button" disabled={busy} onClick={()=>void accept()}>{busy?"Claiming…":"Review & claim"}</button><button className="secondary-button" onClick={()=>setDismissed(true)}>Not now</button></div>;}

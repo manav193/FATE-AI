@@ -1,5 +1,6 @@
 import dotenv from "dotenv";
-import { readFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, mkdirSync, readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { ProviderAccount, ProviderName } from "./types";
 
@@ -375,14 +376,52 @@ export function loadProviderAccounts(): ProviderAccount[] {
   if (extPath && !loadedExternalPaths.has(extPath)) {
     loadExternalProvidersEnv(extPath);
   }
-  const json = process.env.FATE_PROVIDER_ACCOUNTS_JSON;
-  const accounts = json ? fromJson(json) : fromEnvironment();
+  const json = process.env.FATE_PROVIDER_ACCOUNTS_JSON?.trim();
+  let accounts: ProviderAccount[];
+  if (json) {
+    try {
+      accounts = fromJson(json);
+    } catch (error) {
+      console.warn(JSON.stringify({
+        level: "warn",
+        event: "provider_accounts_json_invalid",
+        message: error instanceof Error ? error.message.slice(0, 200) : "Invalid FATE_PROVIDER_ACCOUNTS_JSON",
+      }));
+      accounts = fromEnvironment();
+    }
+  } else {
+    accounts = fromEnvironment();
+  }
   return accounts.filter((account) => account.enabled).sort((a, b) => a.priority - b.priority);
 }
 
-export const providerTimeoutMs = Math.max(5_000, Number(process.env.PROVIDER_TIMEOUT_MS) || 45_000);
-export const compareTimeoutMs = Math.min(60_000, Math.max(5_000, Number(process.env.COMPARE_TIMEOUT_MS) || 35_000));
+export const providerTimeoutMs = Math.min(120_000, Math.max(5_000, Number(process.env.PROVIDER_TIMEOUT_MS) || 25_000));
+export const compareTimeoutMs = Math.min(60_000, Math.max(5_000, Number(process.env.COMPARE_TIMEOUT_MS) || 20_000));
 export const ollamaDiscoveryTimeoutMs = Math.min(10_000, Math.max(500, Number(process.env.OLLAMA_TIMEOUT_MS) || 2_000));
+export function providerTotalTimeoutMs() {
+  return Math.min(180_000, Math.max(10_000, Number(process.env.PROVIDER_TOTAL_TIMEOUT_MS) || 50_000));
+}
+export function streamFirstTokenTimeoutMs() {
+  return Math.min(90_000, Math.max(5_000, Number(process.env.STREAM_FIRST_TOKEN_TIMEOUT_MS) || 20_000));
+}
+export function streamIdleTimeoutMs() {
+  return Math.min(120_000, Math.max(5_000, Number(process.env.STREAM_IDLE_TIMEOUT_MS) || 25_000));
+}
+export function chatMaxTokens() {
+  return Math.min(16_384, Math.max(256, Number(process.env.FATE_CHAT_MAX_TOKENS) || 4_096));
+}
+export function compareMaxTokens() {
+  return Math.min(8_192, Math.max(256, Number(process.env.FATE_COMPARE_MAX_TOKENS) || 1_536));
+}
+export function agentMaxTokens() {
+  return Math.min(16_384, Math.max(512, Number(process.env.FATE_AGENT_MAX_TOKENS) || 4_096));
+}
+export function agentMaxContextChars() {
+  return Math.min(150_000, Math.max(8_000, Number(process.env.FATE_AGENT_MAX_CONTEXT_CHARS) || 48_000));
+}
+export function chatMaxInputTokens() {
+  return Math.min(128_000, Math.max(2_048, Number(process.env.FATE_CHAT_MAX_INPUT_TOKENS) || 24_000));
+}
 export function modelRefreshMinutes() {
   const parsed = Number(process.env.FATE_MODEL_REFRESH_MINUTES);
   return Number.isFinite(parsed) && parsed > 0 ? Math.min(1440, Math.max(1, Math.round(parsed))) : 30;
@@ -401,6 +440,29 @@ export function databaseFilePath(): string {
   const dir = process.env.FATE_DATABASE_DIR?.trim() || process.env.FATE_DATA_DIR?.trim();
   if (dir) return path.join(dir, "fate-ai.sqlite");
   return path.join(process.cwd(), ".fate-ai", "fate-ai.sqlite");
+}
+
+export function resolveWritableDatabasePath(filename: string): string {
+  if (filename === ":memory:") return filename;
+  const resolved = path.resolve(filename);
+  const directory = path.dirname(resolved);
+  try {
+    mkdirSync(directory, { recursive: true });
+    accessSync(directory, fsConstants.W_OK);
+    return resolved;
+  } catch (error) {
+    const fallbackDir = path.join(os.tmpdir(), "fate-ai-data");
+    const fallbackPath = path.join(fallbackDir, path.basename(resolved) || "fate-ai.sqlite");
+    mkdirSync(fallbackDir, { recursive: true });
+    console.warn(JSON.stringify({
+      level: "warn",
+      event: "database_path_fallback",
+      configuredDir: directory,
+      fallbackPath,
+      reason: error instanceof Error ? error.message.slice(0, 160) : "Directory not writable",
+    }));
+    return fallbackPath;
+  }
 }
 
 export function streamCheckpointMs(){return Math.min(5_000,Math.max(250,Number(process.env.FATE_STREAM_CHECKPOINT_MS)||750));}

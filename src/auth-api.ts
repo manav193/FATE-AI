@@ -5,6 +5,11 @@ export interface SessionState{user:AuthUser;workspace:AuthWorkspace;csrfToken:st
 export interface ActiveSession{id:string;current:boolean;device:string;createdAt:string;lastSeenAt:string;expiresAt:string}
 let csrfToken="";
 export const BACKEND_UNCONNECTED_ERROR="Backend API is not connected on this deployment. Deploy the Node backend or configure /api rewrites.";
+export const BACKEND_TIMEOUT_ERROR="Backend timed out or is waking up from cold start. Please wait a few seconds and try again.";
+export const BACKEND_UNAVAILABLE_ERROR="Backend service is temporarily unavailable or waking up. Please try again in a few seconds.";
+
+const AUTH_REQUEST_TIMEOUT_MS=25_000;
+const COLD_START_RETRY_DELAY_MS=1_500;
 
 function configuredApiBaseUrl():string{
   const meta=import.meta as unknown as {env?:{VITE_API_BASE_URL?:string}};
@@ -21,28 +26,44 @@ function requestCredentials():RequestCredentials{
   return configuredApiBaseUrl()?"include":"same-origin";
 }
 
+function isTransientGatewayStatus(status:number):boolean{
+  return status===502||status===503||status===504||status===408;
+}
+
+async function fetchWithTimeout(input:RequestInfo|URL,init:RequestInit,timeoutMs=AUTH_REQUEST_TIMEOUT_MS):Promise<Response>{
+  if(init.signal)return fetch(input,init);
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),timeoutMs);
+  try{
+    return await fetch(input,{...init,signal:controller.signal});
+  }finally{
+    clearTimeout(timer);
+  }
+}
+
 export async function parseApiJson<T>(response:Response,fallbackError:string):Promise<T&{error?:string}>{
   const contentType=(response.headers.get("content-type")||"").toLowerCase();
   const raw=await response.text();
-  if(!raw.trim()){
-    if(response.status===404||response.status===405||response.status===502||response.status===503){
-      throw new Error(BACKEND_UNCONNECTED_ERROR);
-    }
+  const trimmed=raw.trim();
+  if(!trimmed){
+    if(response.status===408||response.status===504)throw new Error(BACKEND_TIMEOUT_ERROR);
+    if(response.status===502||response.status===503)throw new Error(BACKEND_UNAVAILABLE_ERROR);
+    if(response.status===404||response.status===405)throw new Error(BACKEND_UNCONNECTED_ERROR);
     return {} as T&{error?:string};
   }
-  const looksJson=contentType.includes("application/json")||raw.trim().startsWith("{")||raw.trim().startsWith("[");
+  const looksJson=contentType.includes("application/json")||trimmed.startsWith("{")||trimmed.startsWith("[");
   if(!looksJson){
-    if(response.status===404||response.status===405||response.status===502||response.status===503||raw.trim().startsWith("<")){
-      throw new Error(BACKEND_UNCONNECTED_ERROR);
-    }
+    if(response.status===408||response.status===504)throw new Error(BACKEND_TIMEOUT_ERROR);
+    if(response.status===502||response.status===503)throw new Error(BACKEND_UNAVAILABLE_ERROR);
+    if(response.status===404||response.status===405||trimmed.startsWith("<"))throw new Error(BACKEND_UNCONNECTED_ERROR);
     throw new Error(fallbackError);
   }
   try{
     return JSON.parse(raw) as T&{error?:string};
   }catch{
-    if(response.status===404||response.status===405||response.status===502||response.status===503){
-      throw new Error(BACKEND_UNCONNECTED_ERROR);
-    }
+    if(response.status===408||response.status===504)throw new Error(BACKEND_TIMEOUT_ERROR);
+    if(response.status===502||response.status===503)throw new Error(BACKEND_UNAVAILABLE_ERROR);
+    if(response.status===404||response.status===405)throw new Error(BACKEND_UNCONNECTED_ERROR);
     throw new Error(fallbackError);
   }
 }
@@ -61,25 +82,62 @@ async function json<T>(path:string,init?:RequestInit){
   if(!response.ok)throw new Error(body.error||(response.status===404?BACKEND_UNCONNECTED_ERROR:"Request failed"));
   return body;
 }
-export async function currentSession(){
-  try{
-    const response=await fetch(resolveApiInput("/api/auth/session"),{credentials:requestCredentials()});
-    if(!response.ok)return null;
-    const contentType=(response.headers.get("content-type")||"").toLowerCase();
-    if(!contentType.includes("application/json"))return null;
-    const body=await response.json() as Partial<SessionState>;
-    if(!body.user||!body.workspace||!body.csrfToken)return null;
-    setCsrfToken(body.csrfToken);
-    return body as SessionState;
-  }catch{
-    return null;
+export async function currentSession(options:{retryOnColdStart?:boolean;timeoutMs?:number;retryDelayMs?:number}={}){
+  const retryOnColdStart=options.retryOnColdStart??true;
+  const timeoutMs=options.timeoutMs??AUTH_REQUEST_TIMEOUT_MS;
+  const retryDelayMs=options.retryDelayMs??COLD_START_RETRY_DELAY_MS;
+  for(let attempt=0;attempt<(retryOnColdStart?2:1);attempt+=1){
+    try{
+      const response=await fetchWithTimeout(resolveApiInput("/api/auth/session"),{credentials:requestCredentials()},timeoutMs);
+      if(isTransientGatewayStatus(response.status)&&attempt===0&&retryOnColdStart){
+        await new Promise((resolve)=>setTimeout(resolve,retryDelayMs));
+        continue;
+      }
+      if(!response.ok)return null;
+      const contentType=(response.headers.get("content-type")||"").toLowerCase();
+      if(!contentType.includes("application/json"))return null;
+      const body=await response.json() as Partial<SessionState>;
+      if(!body.user||!body.workspace||!body.csrfToken)return null;
+      setCsrfToken(body.csrfToken);
+      return body as SessionState;
+    }catch{
+      if(attempt===0&&retryOnColdStart){
+        await new Promise((resolve)=>setTimeout(resolve,retryDelayMs));
+        continue;
+      }
+      return null;
+    }
   }
+  return null;
 }
-export async function authenticate(mode:"login"|"register",values:{email:string;password:string;displayName?:string}){
-  let response:Response;
-  try{
-    response=await fetch(resolveApiInput(`/api/auth/${mode}`),{method:"POST",headers:{"content-type":"application/json"},credentials:requestCredentials(),body:JSON.stringify(values)});
-  }catch{
+export async function authenticate(mode:"login"|"register",values:{email:string;password:string;displayName?:string},options:{retryOnColdStart?:boolean;timeoutMs?:number;retryDelayMs?:number}={}){
+  const retryOnColdStart=options.retryOnColdStart??true;
+  const timeoutMs=options.timeoutMs??AUTH_REQUEST_TIMEOUT_MS;
+  const retryDelayMs=options.retryDelayMs??COLD_START_RETRY_DELAY_MS;
+  let response:Response|null=null;
+  let lastError:unknown=null;
+  for(let attempt=0;attempt<(retryOnColdStart?2:1);attempt+=1){
+    try{
+      response=await fetchWithTimeout(resolveApiInput(`/api/auth/${mode}`),{method:"POST",headers:{"content-type":"application/json"},credentials:requestCredentials(),body:JSON.stringify(values)},timeoutMs);
+      if(isTransientGatewayStatus(response.status)&&attempt===0&&retryOnColdStart){
+        await new Promise((resolve)=>setTimeout(resolve,retryDelayMs));
+        continue;
+      }
+      break;
+    }catch(error){
+      lastError=error;
+      if(attempt===0&&retryOnColdStart){
+        await new Promise((resolve)=>setTimeout(resolve,retryDelayMs));
+        continue;
+      }
+      if(error instanceof DOMException&&error.name==="AbortError"){
+        throw new Error(BACKEND_TIMEOUT_ERROR);
+      }
+      throw new Error(BACKEND_UNCONNECTED_ERROR);
+    }
+  }
+  if(!response){
+    if(lastError instanceof DOMException&&lastError.name==="AbortError")throw new Error(BACKEND_TIMEOUT_ERROR);
     throw new Error(BACKEND_UNCONNECTED_ERROR);
   }
   const body=await parseApiJson<Partial<SessionState>>(response,"Authentication failed");

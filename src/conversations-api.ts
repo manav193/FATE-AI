@@ -1,4 +1,4 @@
-import { apiFetch } from "./auth-api";
+import { apiFetch, parseApiJson } from "./auth-api";
 
 export interface StoredRoute { provider: string; accountId: string; model: string; failedAttempts: number; latencyMs?: number; fallbackUsed?: boolean; fallbackReason?: string }
 export interface StoredMessage { id: string; role: "user" | "assistant"; text: string; createdAt: string; route?: StoredRoute; error?: boolean; streamState?: "streaming" | "complete" | "interrupted" | "cancelled"; recovery?: string;generationId?:string;usage?:{inputTokens?:number;outputTokens?:number;totalTokens?:number};finishReason?:string }
@@ -24,7 +24,13 @@ export function recoverOrphanedStream(conversation: StoredConversation): StoredC
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await apiFetch(url, init);
-  const body = response.status === 204 ? {} : await response.json().catch(() => ({})) as { error?: string };
+  if (response.status === 204) return {} as T;
+  let body: T & { error?: string };
+  try {
+    body = await parseApiJson<T>(response, `Conversation request failed (${response.status})`);
+  } catch (error) {
+    throw new ConversationApiError(error instanceof Error ? error.message : `Conversation request failed (${response.status})`, response.status);
+  }
   if (!response.ok) throw new ConversationApiError(body.error || `Conversation request failed (${response.status})`, response.status);
   return body as T;
 }

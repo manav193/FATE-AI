@@ -22,13 +22,16 @@ function isLoopbackHostHeader(hostHeader?: string): boolean {
   }
 }
 
-export function configuredCorsOrigins(): string[] {
+function rawConfiguredOriginEntries(): string[] {
   const raw = [process.env.FATE_CORS_ORIGIN, process.env.ALLOWED_ORIGINS].filter((value): value is string => Boolean(value?.trim())).join(",");
   if (!raw) return [];
+  return raw.split(",").map((item) => item.trim()).filter((item) => Boolean(item) && item !== "*");
+}
+
+export function configuredCorsOrigins(): string[] {
   const origins: string[] = [];
-  for (const item of raw.split(",")) {
-    const trimmed = item.trim();
-    if (!trimmed || trimmed === "*") continue;
+  for (const trimmed of rawConfiguredOriginEntries()) {
+    if (trimmed.includes("*")) continue;
     try {
       const parsed = new URL(trimmed);
       if (parsed.protocol === "http:" || parsed.protocol === "https:") {
@@ -37,6 +40,59 @@ export function configuredCorsOrigins(): string[] {
     } catch { /* Ignore invalid origins */ }
   }
   return [...new Set(origins)];
+}
+
+export interface OriginPattern {
+  protocol: "http:" | "https:";
+  hostRegex: RegExp;
+  cspSource: string;
+}
+
+export function configuredOriginPatterns(): OriginPattern[] {
+  const patterns: OriginPattern[] = [];
+  const seen = new Set<string>();
+  for (const trimmed of rawConfiguredOriginEntries()) {
+    if (!trimmed.includes("*")) continue;
+    const match = /^(https?):\/\/([A-Za-z0-9.*-]+)(?::(\d{1,5}))?\/?$/.exec(trimmed);
+    if (!match) continue;
+    const protocol = `${match[1].toLowerCase()}:` as "http:" | "https:";
+    const hostPattern = match[2].toLowerCase();
+    const port = match[3] || "";
+    // Require at least two dot-separated labels and reject bare wildcards like * or *.com
+    const labels = hostPattern.split(".");
+    if (labels.length < 3 || labels.some((label) => !label) || labels.at(-1)!.includes("*") || labels.at(-2)!.includes("*")) {
+      continue;
+    }
+    const key = `${protocol}//${hostPattern}${port ? `:${port}` : ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const escapedHost = hostPattern
+      .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+      .replace(/\*/g, "[a-z0-9-]+");
+    const portPattern = port ? `:${port}` : "";
+    patterns.push({
+      protocol,
+      hostRegex: new RegExp(`^${escapedHost}${portPattern}$`, "i"),
+      cspSource: `${protocol}//${hostPattern}${port ? `:${port}` : ""}`,
+    });
+  }
+  return patterns;
+}
+
+export function isConfiguredCorsOrigin(origin: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (configuredCorsOrigins().includes(parsed.origin)) return true;
+  return configuredOriginPatterns().some((pattern) => pattern.protocol === parsed.protocol && pattern.hostRegex.test(parsed.host));
+}
+
+export function hasConfiguredCorsOrigins(): boolean {
+  return configuredCorsOrigins().length > 0 || configuredOriginPatterns().length > 0;
 }
 
 export function trustProxySetting(): boolean | number | string {
@@ -61,10 +117,10 @@ export function isAllowedOrigin(origin: string, hostHeader?: string): { valid: b
   }
 
   const normalizedOrigin = parsed.origin;
-  if (hostHeader && parsed.host === hostHeader) {
+  if (hostHeader && parsed.host.toLowerCase() === hostHeader.toLowerCase()) {
     return { valid: true, allowed: true };
   }
-  if (configuredCorsOrigins().includes(normalizedOrigin)) {
+  if (isConfiguredCorsOrigin(normalizedOrigin)) {
     return { valid: true, allowed: true };
   }
 

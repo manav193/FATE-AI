@@ -1180,14 +1180,20 @@ export function invalidateProviderCatalogCache(provider?: ProviderName) {
 
 export function startCatalogScheduler(getAccounts: () => ProviderAccount[], intervalMs = modelRefreshIntervalMs()) {
   stopCatalogScheduler();
+  const safeRefresh = () => {
+    try {
+      const accounts = getAccounts();
+      void getUnifiedModelCatalog(accounts, { forceRefresh: true }).catch(() => {});
+    } catch (error) {
+      console.warn(JSON.stringify({ level: "warn", event: "catalog_scheduler_error", message: error instanceof Error ? error.message.slice(0, 200) : "Unknown scheduler error" }));
+    }
+  };
   catalogStartupTimer = setTimeout(() => {
     catalogStartupTimer = null;
-    void getUnifiedModelCatalog(getAccounts(), { forceRefresh: true }).catch(() => {});
+    safeRefresh();
   }, 250);
   catalogStartupTimer.unref();
-  catalogRefreshTimer = setInterval(() => {
-    void getUnifiedModelCatalog(getAccounts(), { forceRefresh: true }).catch(() => {});
-  }, Math.max(30_000, intervalMs));
+  catalogRefreshTimer = setInterval(safeRefresh, Math.max(30_000, intervalMs));
   catalogRefreshTimer.unref();
 }
 
